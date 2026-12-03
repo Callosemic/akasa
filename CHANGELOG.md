@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.12.0 (2026-12-03)
+
+### Features
+
+- **kernel**: Add is_test_mode() and _schema_migrations column timestamps
+  ([`b6f6a10`](https://github.com/Callosemic/akasa/commit/b6f6a108e3d07230680b68cd70868c03710f7ba6))
+
+
 ## v0.11.1 (2026-11-18)
 
 ### Bug Fixes
