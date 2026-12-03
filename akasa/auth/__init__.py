@@ -13,6 +13,7 @@ from akasa.context import (
     get_daemon_cwd,
     get_control_dir_name,
     atomic_write_bytes,
+    is_test_mode,
 )
 from akasa.auth import credentials as _credentials
 from akasa.auth.peer import classify_peer, is_loopback_origin
@@ -32,7 +33,7 @@ def _resolve_global_key_path(control_dir_name: str) -> Path:
     override = os.environ.get("AKASA_MASTER_KEY_PATH")
     if override:
         return Path(override)
-    if os.environ.get("PYTEST_CURRENT_TEST") or getattr(_akasa_context, "_in_test_sandbox", False):
+    if is_test_mode():
         return Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
     return Path.home().joinpath(control_dir_name, "master_key.txt")
 def get_master_key():

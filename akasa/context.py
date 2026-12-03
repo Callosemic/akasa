@@ -13,6 +13,11 @@ except ImportError: _msvcrt = None
 _cwd = os.getcwd()
 _in_test_sandbox = False
 _TRUSTED_HOST_SUFFIXES: typing.Set[str] = set()
+
+
+def is_test_mode() -> bool:
+    """Returns True when running under a test runner or isolated test sandbox."""
+    return os.environ.get("AKASA_TEST_MODE") == "1" or bool(os.environ.get("PYTEST_CURRENT_TEST")) or bool(_in_test_sandbox)
 _FILE_LOCKS_GUARD = threading.Lock()
 _FILE_LOCKS: typing.Dict[str, threading.RLock] = {}
 _TENANT_RESOLVER: typing.Optional[typing.Callable[[], typing.Optional[str]]] = None

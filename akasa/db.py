@@ -91,7 +91,16 @@ def _build_table_ddl_and_indexes(table_name: str, columns: dict) -> Tuple[str, d
 
 
 def _apply_schema_to_conn(conn, schema_dict: dict) -> None:
-    """Applies CREATE TABLE, ALTER TABLE ADD COLUMN diffing, and declarative indexes to an open SQLite connection."""
+    """Applies CREATE TABLE, ALTER TABLE ADD COLUMN diffing, and declarative indexes to an open SQLite connection.
+
+    Records `_schema_migrations.added_at` once per `(table_name, col_name)`: when the column is added, or first
+    seen for a column that predates the `_schema_migrations` table.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS _schema_migrations "
+        "(table_name TEXT NOT NULL, col_name TEXT NOT NULL, added_at REAL NOT NULL, PRIMARY KEY (table_name, col_name))"
+    )
+    now_ts = time.time()
     for table_name, columns in (schema_dict or {}).items():
         if not isinstance(columns, dict):
             continue
@@ -105,6 +114,11 @@ def _apply_schema_to_conn(conn, schema_dict: dict) -> None:
                     conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col} {dtype}")
                 except Exception as e:
                     print(f"⚠️ Auto-migration failed for {table_name}.{col}: {e}")
+                    continue
+            conn.execute(
+                "INSERT OR IGNORE INTO _schema_migrations (table_name, col_name, added_at) VALUES (?, ?, ?)",
+                (table_name, col, now_ts),
+            )
         for idx_sql in index_sqls:
             try:
                 conn.execute(idx_sql)

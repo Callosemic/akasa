@@ -55,6 +55,7 @@ akasa/
 │   │       ├── def is_host_allowed(host, trusted_suffixes, allowed_hosts) # DNS-rebinding guard: accepts loopback hostnames, exact registered hosts, and hosts under a trusted suffix.
 │   │       └── def is_loopback_origin(url_str) # True when an Origin/Referer URL points at a loopback hostname (port ignored).
 │   ├── context.py                  # Ring 0: Pure stdlib execution context (ExecutionFrame), atomic file writes, and stateless utilities
+│   │   ├── def is_test_mode()      # [stale?] Returns True when running under a test runner or isolated test sandbox.
 │   │   ├── class ExecutionFrame    # Slotted execution frame bound to contextvars across HTTP, IPC, Worker and CLI calls; carries the call's origin (ui, public, mcp, routine, agent, worker, cli) and baggage.
 │   │   ├── def execution_frame(workspace_id, transport, method, payload, ...) # [stale?] Context manager binding an ExecutionFrame; an explicit origin wins, nested frames inherit origin and merge baggage, and each transport has a default origin.
 │   │   ├── def get_current_frame() # Returns the currently active ExecutionFrame on this context/thread, or None.
@@ -287,6 +288,8 @@ akasa/
         │   └── class TestExecutionFrameOrigin(unittest.TestCase) # Transport defaults, explicit origins, inheritance, and jobs running with the submitter's origin.
         ├── test_settings_is_set.py # Tests that SettingsManager.is_set distinguishes saved values from schema defaults in every scope
         │   └── class TestSettingsIsSet(unittest.TestCase) # Verifies SettingsManager.is_set distinguishes saved values from schema defaults across every scope.
+        ├── test_test_mode_and_schema_migrations.py # Unit tests for akasa.context.is_test_mode() and akasa.db._schema_migrations recording.
+        │   └── class TestIsTestModeAndSchemaMigrations(unittest.TestCase) # [stale?] Verifies is_test_mode() flag sources and idempotent _schema_migrations column timestamps.
         ├── test_three_way_merge.py # Tests for the merge: one-sided and identical changes, edits to different and neighbouring lines, overlapping edits as conflicts that return...
         │   └── class TestThreeWayMerge(unittest.TestCase) # three_way_merge_text(base, disk, incoming) merges two edits of one base, or reports a conflict and loses nothing.
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd

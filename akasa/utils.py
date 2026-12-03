@@ -13,6 +13,7 @@ from akasa.context import (
     get_current_baggage,
     get_current_frame,
     get_current_origin,
+    is_test_mode,
     set_tenant_resolver,
     resolve_active_tenant,
     sniff_tenant_id,

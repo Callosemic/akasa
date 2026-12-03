@@ -20,4 +20,5 @@ jobs:
     with:
       trigger_repo: akasa
       trigger_sha: ${{ github.sha }}
-    secrets: inherit
+    secrets:
+      STACK_READ_TOKEN: ${{ secrets.STACK_READ_TOKEN }}

@@ -15,6 +15,7 @@ Host applications configure Akasa's spatial physics and runtime diagnostics thro
 | `AKASA_CONFIG` | *Unset* | Optional absolute path override for the active workspace `config.json`. |
 | `AKASA_BOOT_TOKEN` | *Auto-generated* | 32-character hex runtime session token (`BOOT_TOKEN`). When unset, lazily resolves to durable token in `<daemon cwd>/<control dir>/auth/session_token` via `credentials.py`. Anchored in `os.environ` to survive `os.execv()` and reloader restarts. |
 | `AKASA_DEBUG` | `"0"` | Set to `"1"` to enable verbose stdout telemetry for VFS physical writes, idempotency drops, and `vfs_mutated` broadcasts. |
+| `AKASA_TEST_MODE` | *Unset* | Set to `"1"` by test runners so `is_test_mode()` returns `True` even before `akasa.reset_state()` is called. |
 
 ---
 
@@ -206,6 +207,7 @@ ext_bp = AkasaExtension(
     * get_current_frame() -> Optional[ExecutionFrame]: Returns active frame or None.
     * get_current_origin() -> Optional[str]: The active frame's origin, or None outside a frame.
     * get_current_baggage() -> Dict[str, Any]: Returns a shallow copy of the active frame's baggage dictionary.
+    * is_test_mode() -> bool: Returns `True` when `AKASA_TEST_MODE=1`, `PYTEST_CURRENT_TEST` is set, or `_in_test_sandbox` is active.
     * resolve_active_tenant(default="default") -> str: Resolves tenant from active frame or injected resolver.
     * sniff_tenant_id() -> str: Returns resolved active tenant workspace_id.
     * atomic_write_bytes(filepath, data, mode=None, lock=False) / atomic_write_text(filepath, content, encoding="utf-8", mode=None, lock=False): Atomic write with optional inter-process locking on .state.lock.
