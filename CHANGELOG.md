@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v0.12.1 (2026-12-03)
+
+### Bug Fixes
+
+- **hooks**: Make the event-bus barrier wait for running hooks; reset waits for them
+  ([`a511029`](https://github.com/Callosemic/akasa/commit/a51102951c61de6326bc6c6197e0971df1766e3a))
+
+
 ## v0.12.0 (2026-12-03)
 
 ### Features
