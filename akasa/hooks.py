@@ -275,18 +275,32 @@ class HookRegistry:
         return merged
     def sync_event_bus_barrier(self, timeout: float = 5.0) -> bool:
         """Waits for all currently queued Akasa-EventBus background hook tasks to complete."""
-        done_events = [threading.Event() for _ in range(4)]
+        # Each sentinel holds its worker until every worker holds one. The queue is first in, first out,
+        # so once all workers hold a sentinel at once, every task queued before them has finished. (A
+        # sentinel that only set an event could run on a free worker while another still ran a hook.)
+        workers = self._bg_executor._max_workers
+        if threading.current_thread().name.startswith("Akasa-EventBus"):
+            workers -= 1  # called from a hook: its own worker is busy running the caller, not an earlier task
+        arrived = threading.Semaphore(0)
+        release = threading.Event()
+
+        def _hold():
+            arrived.release()
+            release.wait()  # set in the finally below, whatever happens
+
         try:
-            for ev in done_events:
-                self._bg_executor.submit(ev.set)
+            for _ in range(workers):
+                self._bg_executor.submit(_hold)
         except RuntimeError:
             return True
         deadline = time.time() + timeout
-        for ev in done_events:
-            remaining = max(0.01, deadline - time.time())
-            if not ev.wait(timeout=remaining):
-                return False
-        return True
+        try:
+            for _ in range(workers):
+                if not arrived.acquire(timeout=max(0.01, deadline - time.time())):
+                    return False
+            return True
+        finally:
+            release.set()
     def emit_background(self, event_name, *args, **kwargs):
         """Dispatches long-running hooks to a background thread to prevent blocking."""
         if event_name == 'config_mutated':

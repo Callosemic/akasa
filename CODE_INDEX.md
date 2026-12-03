@@ -21,7 +21,7 @@ akasa/
 │   │   ├── def configure(control_dir, trusted_namespaces, extension_namespaces, core_modules, ...) # Phase A: Headless-safe process & HookRegistry physics configuration.
 │   │   ├── def init_app(app, token_header, public_routes, public_prefixes, ...) # Phase B: Wires Flask transport, authentication gate, public-origin read-only frame lifecycle, DB connection teardown, and optional SSE stream.
 │   │   ├── def boot(skip_if_reloader_parent) # Ignites the Akasa kernel lifecycle (DB migrations, VFS write pipeline, and Worker Metronome).
-│   │   └── def reset_state(cwd, control_dir) # First-class test harness reset: delegates to each Ring subsystem's reset() contract.
+│   │   └── def reset_state(cwd, control_dir) # [stale?] First-class test harness reset: delegates to each Ring subsystem's reset() contract.
 │   ├── auth/                       # Ring 4: Authentication blueprint, token exchange, and Fernet encryption
 │   │   ├── __init__.py             # Authentication and Fernet key rotation endpoints
 │   │   │   ├── def get_master_key() # Loads or generates the global Fernet master key.
@@ -55,9 +55,9 @@ akasa/
 │   │       ├── def is_host_allowed(host, trusted_suffixes, allowed_hosts) # DNS-rebinding guard: accepts loopback hostnames, exact registered hosts, and hosts under a trusted suffix.
 │   │       └── def is_loopback_origin(url_str) # True when an Origin/Referer URL points at a loopback hostname (port ignored).
 │   ├── context.py                  # Ring 0: Pure stdlib execution context (ExecutionFrame), atomic file writes, and stateless utilities
-│   │   ├── def is_test_mode()      # [stale?] Returns True when running under a test runner or isolated test sandbox.
+│   │   ├── def is_test_mode()      # Returns True when running under a test runner or isolated test sandbox.
 │   │   ├── class ExecutionFrame    # Slotted execution frame bound to contextvars across HTTP, IPC, Worker and CLI calls; carries the call's origin (ui, public, mcp, routine, agent, worker, cli) and baggage.
-│   │   ├── def execution_frame(workspace_id, transport, method, payload, ...) # [stale?] Context manager binding an ExecutionFrame; an explicit origin wins, nested frames inherit origin and merge baggage, and each transport has a default origin.
+│   │   ├── def execution_frame(workspace_id, transport, method, payload, ...) # Context manager binding an ExecutionFrame; enforces sticky public origin, merges baggage, and resolves tenants.
 │   │   ├── def get_current_frame() # Returns the currently active ExecutionFrame on this context/thread, or None.
 │   │   ├── def get_current_origin() # Who started the active call chain ('ui', 'worker', or a host-set origin such as 'mcp'), or None outside a frame.
 │   │   ├── def get_current_baggage() # Returns a shallow copy of the active ExecutionFrame's domain-agnostic baggage dictionary.
@@ -103,8 +103,8 @@ akasa/
 │   │   ├── def close_workspace_connections(workspace_id, **kwargs) # Evicts and closes thread-local SQLite connections for an unmounting tenant workspace.
 │   │   ├── def evict_cached_connection(workspace_id, db_name) # Safely closes and removes a single cached database connection on the current thread.
 │   │   ├── def close_thread_connections() # Closes and purges all cached SQLite connections on the calling thread to prevent FD leaks in per-request WSGI threads.
-│   │   ├── def reset()             # [stale?] Closes pooled thread-local SQLite connections for isolated test harnesses.
-│   │   └── def get_connection(db_name, workspace_id) # [stale?] Returns a thread-local SQLite connection configured with Row factory and 16-database per-workspace LRU pooling.
+│   │   ├── def reset()             # Closes thread-local SQLite connections and increments generation to retire connections across all threads.
+│   │   └── def get_connection(db_name, workspace_id) # Returns a thread-local SQLite connection, using 3-workspace/16-database LRU pooling and auto-schema application.
 │   ├── events.py                   # Thread-safe SSE event bus and client queue manager
 │   │   └── class EventBus          # Thread-safe Server-Sent Events (SSE) broadcasting bus and subscriber queue manager.
 │   ├── extension.py                # Ring 4: Extension SDK context wrappers, SettingsManager, and JobManager
@@ -130,7 +130,7 @@ akasa/
 │   │   ├── class HookPayload_PreFileSave(TypedDict) # Payload emitted immediately before physical VFS disk mutation.
 │   │   ├── class HookPayload_JobBatonPassed(TypedDict) # Telemetry payload emitted during background worker step transitions.
 │   │   ├── class HookPayload_SystemError(TypedDict) # System-wide error telemetry payload for unhandled exceptions.
-│   │   └── class HookRegistry      # The central Event Bus for the Akasa Micro-Kernel; background hooks run with the emitter's origin.
+│   │   └── class HookRegistry      # [stale?] The central Event Bus for the Akasa Micro-Kernel; background hooks run with the emitter's origin.
 │   ├── merge.py                    # The three-way text merge, rewritten as one algorithm that also exists line for line in sutram's JavaScript (issue #18).
 │   │   └── def three_way_merge_text(base_text, disk_text, incoming_text) # Deterministic 3-Way Text Merger (Base -> Disk vs. Base -> Incoming).
 │   ├── process.py                  # Volume-sandboxed process manager and execution wrapper
@@ -260,7 +260,7 @@ akasa/
     │   │   ├── def collect_unique_files(directories, extensions) # Walks the given directories and returns each file with a listed extension once, skipping __pycache__.
     │   │   └── def report_violation(rule_name, filepath, line_num, message) # Prints one rule violation with its repo-relative location and counts it.
     │   └── rules_python.py         # AST visitor rules enforcing Tier 1 substrate purity and guardrails
-    │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # [stale?] AST visitor that checks one kernel module against the Tier 1 substrate rules.
+    │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # AST visitor that checks one kernel module against the Tier 1 substrate rules.
     │       └── def check_python_files() # Parses every Python file in the kernel and runs KernelFitnessVisitor over it.
     ├── fitness_functions.py        # CLI executable entry point for fitness validation
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
@@ -275,10 +275,12 @@ akasa/
         │   └── class TestForwardedHeaderMembraneRule(unittest.TestCase) # S1: the FORWARDED_HEADER_MEMBRANE fitness rule keeps forwarding-header reads inside akasa/auth/peer.py.
         ├── test_bounded_cache_baggage_and_public_origin.py # Behavioral unit tests for Ring 0 BoundedCache, ExecutionFrame baggage propagation, public-origin read-only VFS enforcement, MemoryVFSTransac...
         │   ├── class TestBoundedCache(unittest.TestCase) # BoundedCache enforces LRU capacity, revision matching, monotonic TTL, defensive cloning, and reset purging.
-        │   ├── class TestExecutionFrameBaggageAndWorkers(unittest.TestCase) # [stale?] ExecutionFrame baggage merges across nested frames, run_parallel(), and worker job payloads.
-        │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # [stale?] Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
+        │   ├── class TestExecutionFrameBaggageAndWorkers(unittest.TestCase) # ExecutionFrame baggage merges across nested frames, run_parallel(), and worker job payloads.
+        │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
+        ├── test_event_bus_barrier.py # Tests that the event-bus barrier waits for every background hook queued before it, reports a timeout, and that reset_state() waits for queue...
+        │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
         ├── test_kernel_hardening.py # Unit tests for RFC 0048 VFS micro-batching, idempotency, slotted AkasaURI, hook auth caching, and SQLite PRAGMAs
-        │   └── class TestAkasaKernelHardening(unittest.TestCase) # [stale?] Behavioral unit tests for RFC 0048 Akasa Micro-Kernel Hardening and Row factory access.
+        │   └── class TestAkasaKernelHardening(unittest.TestCase) # Behavioral unit tests for RFC 0048 Akasa Micro-Kernel hardening, VFS idempotency, and system isolation.
         ├── test_process_tree_timeout.py # ProcessManager.run() and execute_binary(timeout=...) kill the whole process tree on timeout, and shell commands run as written.
         │   └── class TestProcessTreeTimeout(unittest.TestCase) # A shell that backgrounds a long sleep leaves nothing running after its timeout.
         ├── test_protected_vfs_targets.py # Tests for host-registered protected VFS targets: whole-segment matching and import-shadowing paths
@@ -289,7 +291,7 @@ akasa/
         ├── test_settings_is_set.py # Tests that SettingsManager.is_set distinguishes saved values from schema defaults in every scope
         │   └── class TestSettingsIsSet(unittest.TestCase) # Verifies SettingsManager.is_set distinguishes saved values from schema defaults across every scope.
         ├── test_test_mode_and_schema_migrations.py # Unit tests for akasa.context.is_test_mode() and akasa.db._schema_migrations recording.
-        │   └── class TestIsTestModeAndSchemaMigrations(unittest.TestCase) # [stale?] Verifies is_test_mode() flag sources and idempotent _schema_migrations column timestamps.
+        │   └── class TestIsTestModeAndSchemaMigrations(unittest.TestCase) # Verifies is_test_mode() flag sources and idempotent _schema_migrations column timestamps.
         ├── test_three_way_merge.py # Tests for the merge: one-sided and identical changes, edits to different and neighbouring lines, overlapping edits as conflicts that return...
         │   └── class TestThreeWayMerge(unittest.TestCase) # three_way_merge_text(base, disk, incoming) merges two edits of one base, or reports a conflict and loses nothing.
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd

@@ -246,6 +246,9 @@ def reset_state(cwd: Optional[str] = None, control_dir: Optional[str] = None) ->
     # Then flush queued VFS writes while the tenant resolver and mounts that resolved them still apply;
     # a write that ran after context.reset() could resolve to a path relative to the next sandbox.
     _akasa_vfs.drain_write_queue()
+    # The flushed writes emit vfs_mutated, whose hooks run on the event bus and may open databases:
+    # let every queued background hook finish while the old daemon cwd still applies.
+    hooks.sync_event_bus_barrier()
     _akasa_context.reset()
     set_tenant_resolver(_flask_http_tenant_resolver)
     hooks.reset()
