@@ -4,22 +4,76 @@ import sys
 import shlex
 import shutil
 import subprocess
+import threading
 from pathlib import Path
+from akasa.context import get_current_frame, resolve_active_tenant
 from akasa.vfs import _resolve_physical_path
 
+_JOB_OUTPUT_OPENER = None
+_JOB_PROC_LOCK = threading.Lock()
+_JOB_ACTIVE_PROCS = {}
+_CANCELLED_JOB_IDS = set()
 
-def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, text=True, popen=False, **kwargs):
+
+def set_job_output_opener(opener_fn) -> None:
+    """DI Interface: binds the job-owned output file opener without creating a process <-> workers import cycle."""
+    global _JOB_OUTPUT_OPENER
+    _JOB_OUTPUT_OPENER = opener_fn
+
+
+class JobCancelledError(RuntimeError):
+    """Raised when an immediate job is cancelled before or during child process execution."""
+
+
+def mark_job_cancelled(job_id: str) -> None:
+    """Marks job_id as cancelled and kills any active child process tree registered under it."""
+    if not job_id:
+        return
+    with _JOB_PROC_LOCK:
+        _CANCELLED_JOB_IDS.add(job_id)
+        procs = list(_JOB_ACTIVE_PROCS.get(job_id, ()))
+    for proc in procs:
+        _kill_process_tree(proc)
+
+
+def is_job_cancelled(job_id: str) -> bool:
+    if not job_id:
+        return False
+    with _JOB_PROC_LOCK:
+        return job_id in _CANCELLED_JOB_IDS
+
+
+def clear_job_cancelled(job_id: str) -> None:
+    if not job_id:
+        return
+    with _JOB_PROC_LOCK:
+        _CANCELLED_JOB_IDS.discard(job_id)
+        _JOB_ACTIVE_PROCS.pop(job_id, None)
+
+
+def reset() -> None:
+    """Clears active job-process tracking and cancelled job IDs for isolated test harnesses."""
+    with _JOB_PROC_LOCK:
+        _CANCELLED_JOB_IDS.clear()
+        _JOB_ACTIVE_PROCS.clear()
+
+
+def _current_job_id():
+    frame = get_current_frame()
+    return frame.job_id if frame is not None else None
+
+
+def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, text=True, popen=False, output_path=None, **kwargs):
     """
     Universal binary execution wrapper resolving system PATH, venv directories,
     and module CLI fallbacks across systemd, desktop, and isolated environments.
+    When output_path is given, stdout and stderr stream directly to that file with no reader thread.
     """
     if kwargs.get("shell"):
-        # The shell parses the command line itself, so it is passed through as one string, unresolved.
-        # (Resolving its first word as a binary turned "a && b" into `python -m "a && b"`.)
         full_cmd = cmd if isinstance(cmd, str) else shlex.join(str(part) for part in cmd)
         if not full_cmd.strip():
             raise ValueError("Command cannot be empty.")
-        return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, **kwargs)
+        return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, **kwargs)
 
     cmd_args = [cmd] if isinstance(cmd, str) else list(cmd)
     if not cmd_args:
@@ -39,14 +93,19 @@ def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, te
     else:
         module_name = bin_name.replace('-', '_')
         full_cmd = [sys.executable, '-m', module_name] + cmd_args[1:]
-    return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, **kwargs)
+    return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, **kwargs)
 
 
-def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, **kwargs):
+def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=None, **kwargs):
     """Starts a resolved command with the boot token removed from its environment."""
+    jid = _current_job_id()
+    if jid and is_job_cancelled(jid):
+        raise JobCancelledError(f"Job '{jid}' was cancelled before spawning.")
     child_env = dict(os.environ) if env is None else dict(env)
     child_env.pop("AKASA_BOOT_TOKEN", None)
     if popen:
+        if output_path is not None:
+            raise ValueError("output_path is not supported with popen=True.")
         if capture_output:
             kwargs.setdefault("stdout", subprocess.PIPE)
             kwargs.setdefault("stderr", subprocess.PIPE)
@@ -58,7 +117,7 @@ def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, **kwargs):
             **kwargs
         )
 
-    if kwargs.get("timeout") is None:
+    if kwargs.get("timeout") is None and output_path is None and not jid:
         return subprocess.run(
             full_cmd,
             cwd=cwd,
@@ -68,7 +127,7 @@ def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, **kwargs):
             text=text,
             **kwargs
         )
-    return _run_with_tree_timeout(full_cmd, cwd, child_env, check, capture_output, text, **kwargs)
+    return _run_with_tree_timeout(full_cmd, cwd, child_env, check, capture_output, text, output_path=output_path, **kwargs)
 
 
 def _kill_process_tree(proc) -> None:
@@ -88,13 +147,19 @@ def _kill_process_tree(proc) -> None:
         pass
 
 
-def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, timeout=None, input=None, **kwargs):
+def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, timeout=None, input=None, output_path=None, **kwargs):
     """
-    subprocess.run() semantics, except that a timeout kills the whole process tree. subprocess.run() only kills
-    the direct child, so grandchildren of a shell, test runner or build tool survive holding locks and ports.
-    The child is started as the leader of a new session (POSIX) or process group (Windows) so the tree can be killed.
+    subprocess.run() semantics, except that a timeout or job cancellation kills the whole process tree.
+    When output_path is given, stdout and stderr write directly to that file with no reader thread.
     """
-    if capture_output:
+    out_handle = None
+    if output_path is not None:
+        if _JOB_OUTPUT_OPENER is None:
+            raise PermissionError("No job output opener is registered.")
+        out_handle = _JOB_OUTPUT_OPENER(str(output_path), workspace_id=resolve_active_tenant())
+        kwargs["stdout"] = out_handle
+        kwargs["stderr"] = subprocess.STDOUT
+    elif capture_output:
         kwargs.setdefault("stdout", subprocess.PIPE)
         kwargs.setdefault("stderr", subprocess.PIPE)
     if input is not None:
@@ -105,21 +170,41 @@ def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, time
     else:
         kwargs.setdefault("creationflags", getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
 
-    with subprocess.Popen(full_cmd, cwd=cwd, env=env, text=text, **kwargs) as proc:
+    jid = _current_job_id()
+    try:
+        with _JOB_PROC_LOCK:
+            if jid and jid in _CANCELLED_JOB_IDS:
+                raise JobCancelledError(f"Job '{jid}' was cancelled before spawning.")
+            proc = subprocess.Popen(full_cmd, cwd=cwd, env=env, text=text, **kwargs)
+            if jid:
+                _JOB_ACTIVE_PROCS.setdefault(jid, []).append(proc)
         try:
-            stdout, stderr = proc.communicate(input, timeout=timeout)
-        except subprocess.TimeoutExpired as exc:
-            _kill_process_tree(proc)
-            try:
-                stdout, stderr = proc.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                # A descendant that escaped the group still holds the pipes; stop waiting for it.
-                stdout, stderr = exc.output, exc.stderr
-            raise subprocess.TimeoutExpired(proc.args, timeout, output=stdout, stderr=stderr) from None
-        except BaseException:
-            _kill_process_tree(proc)
-            raise
-        retcode = proc.poll()
+            with proc:
+                try:
+                    stdout, stderr = proc.communicate(input, timeout=timeout)
+                except subprocess.TimeoutExpired as exc:
+                    _kill_process_tree(proc)
+                    try:
+                        stdout, stderr = proc.communicate(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        stdout, stderr = exc.output, exc.stderr
+                    raise subprocess.TimeoutExpired(proc.args, timeout, output=stdout, stderr=stderr) from None
+                except BaseException:
+                    _kill_process_tree(proc)
+                    raise
+                retcode = proc.poll()
+        finally:
+            if jid:
+                with _JOB_PROC_LOCK:
+                    active = _JOB_ACTIVE_PROCS.get(jid)
+                    if active and proc in active:
+                        active.remove(proc)
+    finally:
+        if out_handle is not None:
+            out_handle.close()
+
+    if jid and is_job_cancelled(jid):
+        raise JobCancelledError(f"Job '{jid}' was cancelled.")
     if check and retcode:
         raise subprocess.CalledProcessError(retcode, proc.args, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)

@@ -2,11 +2,16 @@
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 
+import akasa
+import akasa.utils as akasa_utils
 from akasa.process import ProcessManager, execute_binary
+from akasa.workers import _init_worker_schema
+from akasa.workers.scratch import create_scratch_dir
 
 
 def _alive(pid: int) -> bool:
@@ -78,6 +83,90 @@ class TestProcessTreeTimeout(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired) as caught:
             ProcessManager("default").run(["bash", "-c", "echo started; sleep 30"], cwd=self.tmp.name, timeout=1)
         self.assertIn("started", caught.exception.output or "")
+
+    def test_output_path_grows_while_process_runs(self):
+        orig_cwd = akasa_utils.get_daemon_cwd()
+        akasa.reset_state(cwd=self.tmp.name, control_dir=".akasa")
+        try:
+            _init_worker_schema("default")
+            job_dir = Path(self.tmp.name) / ".akasa" / "cache" / "job_scratch"
+            create_scratch_dir(job_dir.as_posix(), {}, owner="job_log_test", workspace_id="default")
+            out_file = job_dir / "live.log"
+            seen_mid_run = []
+
+            def _watch():
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    if out_file.exists() and out_file.stat().st_size > 0:
+                        seen_mid_run.append(out_file.read_text(encoding="utf-8"))
+                        if "line_one" in seen_mid_run[-1]:
+                            return
+                    time.sleep(0.03)
+
+            watcher = threading.Thread(target=_watch, daemon=True)
+            watcher.start()
+            res = execute_binary(
+                ["bash", "-c", "echo line_one; sleep 0.5; echo line_two >&2"],
+                cwd=self.tmp.name,
+                output_path=out_file.as_posix(),
+                timeout=5,
+            )
+            watcher.join(timeout=2)
+            self.assertEqual(res.returncode, 0)
+            self.assertTrue(out_file.exists(), "output_path file must be created")
+            self.assertTrue(seen_mid_run, "output_path must grow while the process is still running")
+            final_text = out_file.read_text(encoding="utf-8")
+            self.assertIn("line_one", final_text)
+            self.assertIn("line_two", final_text)
+        finally:
+            akasa.reset_state(cwd=orig_cwd, control_dir=".akasa")
+
+    def test_output_path_outside_job_folder_refused(self):
+        orig_cwd = akasa_utils.get_daemon_cwd()
+        akasa.reset_state(cwd=self.tmp.name, control_dir=".akasa")
+        try:
+            _init_worker_schema("default")
+            outside_log = Path(self.tmp.name) / "unregistered.log"
+            marker = Path(self.tmp.name) / "started.txt"
+            with self.assertRaises(PermissionError):
+                execute_binary(
+                    ["bash", "-c", f"echo ran > {marker.as_posix()}"],
+                    cwd=self.tmp.name,
+                    output_path=outside_log.as_posix(),
+                    timeout=5,
+                )
+            self.assertFalse(marker.exists(), "Process must not start when output_path is outside a job-owned folder")
+        finally:
+            akasa.reset_state(cwd=orig_cwd, control_dir=".akasa")
+
+    def test_popen_with_output_path_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            execute_binary(["echo", "hi"], cwd=self.tmp.name, popen=True, output_path="/tmp/x.log")
+
+    @staticmethod
+    def _find_workers_imports(source: str):
+        import ast as _ast
+        hits = []
+        tree = _ast.parse(source)
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    if alias.name == "akasa.workers" or alias.name.startswith("akasa.workers."):
+                        hits.append(alias.name)
+            elif isinstance(node, _ast.ImportFrom) and node.module:
+                if node.module == "akasa.workers" or node.module.startswith("akasa.workers."):
+                    hits.append(node.module)
+        return hits
+
+    def test_process_py_imports_nothing_from_akasa_workers(self):
+        """Carry-over Item 1: akasa/process.py imports nothing from akasa.workers (with negative plant check)."""
+        proc_file = Path(__file__).resolve().parent.parent.parent / "akasa" / "process.py"
+        src = proc_file.read_text(encoding="utf-8")
+        self.assertEqual(self._find_workers_imports(src), [])
+        anchor = "from akasa.vfs import _resolve_physical_path"
+        self.assertEqual(src.count(anchor), 1, "Plant anchor must match exactly once")
+        planted = src.replace(anchor, anchor + "\nimport akasa.workers")
+        self.assertIn("akasa.workers", self._find_workers_imports(planted))
 
 
 if __name__ == "__main__":

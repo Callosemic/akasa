@@ -139,6 +139,13 @@ class KernelFitnessVisitor(ast.NodeVisitor):
                     node.lineno,
                     f"Tier 1 kernel cannot import from host application '{alias.name}'."
                 )
+            if not self.is_test and (alias.name == 'kiemma' or alias.name.startswith('kiemma.')):
+                report_violation(
+                    "KIEMMA_IMPORT_ISOLATION",
+                    self.filepath,
+                    node.lineno,
+                    f"Production code in akasa must never import test kit '{alias.name}'."
+                )
             if self.filename not in SQLITE_WHITELIST and alias.name == 'sqlite3':
                 report_violation(
                     "THREAD_LOCAL_POOLING_MANDATE",
@@ -175,6 +182,13 @@ class KernelFitnessVisitor(ast.NodeVisitor):
                 self.filepath,
                 node.lineno,
                 f"Tier 1 kernel cannot import from host application '{node.module}'."
+            )
+        if not self.is_test and node.module and (node.module == 'kiemma' or node.module.startswith('kiemma.')):
+            report_violation(
+                "KIEMMA_IMPORT_ISOLATION",
+                self.filepath,
+                node.lineno,
+                f"Production code in akasa must never import test kit '{node.module}'."
             )
         if not self.is_test and node.module:
             if node.module == 'flask' or node.module.startswith('flask.'):

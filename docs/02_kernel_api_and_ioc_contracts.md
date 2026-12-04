@@ -165,10 +165,17 @@ ext_bp = AkasaExtension(
    * ctx.get_registered_capabilities() -> Dict[str, Dict[str, Any]]: Returns a shallow copy of the capability registry.
    * get_registered_settings_schemas(workspace_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]: Returns all registered settings schemas with recursive dynamic node materialization.
    * ctx.store (StoreManager): .get(filename, key, default=None), .set(filename, key, value) (persisted in <tenant_control_dir>/data/<ext_name>/<filename>).
- * Subprocess Execution (ctx.exec -> ProcessManager):
-   * Resolves binaries via execute_binary across system PATH, active virtual environments, and python module CLI fallbacks. Strips `AKASA_BOOT_TOKEN` from child environments.
-   * .run(cmd, volume: Optional[str] = None, **kwargs) -> subprocess.CompletedProcess (defaults to capture_output=True, text=True, timeout=60; on timeout, terminates the entire process tree via session/group signaling). When `shell=True`, strings and argument sequences are passed through unmolested without binary-token resolution.
-   * .popen(cmd, volume: Optional[str] = None, **kwargs) -> subprocess.Popen.
+ * Subprocess Execution (ctx.exec -> ProcessManager, `akasa.process`):
+   * Resolves binaries via `execute_binary` across system PATH, active virtual environments, and python module CLI fallbacks. Strips `AKASA_BOOT_TOKEN` from child environments.
+   * `.run(cmd, volume: Optional[str] = None, output_path: Optional[str] = None, **kwargs) -> subprocess.CompletedProcess` (defaults to `capture_output=True`, `text=True`, `timeout=60`; on timeout or job cancellation, terminates the entire process tree). When `output_path` is set, child `stdout` and `stderr` stream directly to that file via `open_job_output` (must be inside an active registered job-owned folder), and `res.stdout` / `res.stderr` are `None`. Passing `output_path` with `popen=True` raises `ValueError`.
+   * `akasa.process.reset()`: clears active job-process tracking and cancelled job IDs (called by `akasa.reset_state()`).
+   * `.popen(cmd, volume: Optional[str] = None, **kwargs) -> subprocess.Popen`.
+ * Immediate-Job Cancellation & Job-Owned Scratch (`akasa.workers`, `akasa.workers.scratch`, `akasa.settings`):
+   * `cancel_immediate_job(job_id, workspace_id=None) -> bool` (SDK: `ctx.jobs.cancel_immediate(job_id)`): cancels a `pending` or `processing` immediate job (killing its process tree if `processing`) and marks it `cancelled`; no-op returning `False` on finished jobs.
+   * `create_scratch_dir(scratch_root, sources, exclude_names=(), ttl_seconds=3600, owner="scratch", workspace_id="default", link_siblings_of=None)`: creates a job-owned scratch directory confined to `<tenant_control_dir>/cache/` and registers it in `ephemeral_artifacts`.
+   * `write_scratch_files(scratch_root, file_buffers)` / `remove_scratch_dir(scratch_root, workspace_id="default")` / `open_job_output(path, workspace_id="default")`: confined strictly to `<tenant_control_dir>/cache/` and active (unexpired) job-owned folders.
+   * `read_file_range(filepath, workspace_id="default", offset=0, max_bytes=65536) -> (text, next_offset, total_size)`: byte-offset UTF-8 reader accepting only `vfs://` URIs or paths inside an active job-owned folder.
+   * `akasa.settings`: Ring 4 home of `SettingsManager`, `StoreManager`, `MASKED_SECRET_SENTINEL`, and `get_registered_settings_schemas` (re-exported from `akasa.extension` for published-API compatibility).
  * Path, DAG & Event Helpers:
    * ctx.resolve_path(filepath) -> Optional[str]
    * ctx.find_path_candidates(query_path, **kwargs) -> List[Dict]

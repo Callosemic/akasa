@@ -23,8 +23,22 @@ from akasa.context import (
 from akasa.events import sse_bus
 from akasa.hooks import hooks
 from akasa.db import get_connection, apply_declarative_schema, evict_cached_connection, close_thread_connections, _REGISTERED_SCHEMAS
-from akasa.vfs import execute_vfs_delete
-from akasa.state import get_workspace_physics, get_all_workspace_ids, is_extension_enabled
+from akasa.process import (
+    JobCancelledError,
+    clear_job_cancelled,
+    is_job_cancelled,
+    mark_job_cancelled,
+    reset as _reset_process_state,
+    set_job_output_opener,
+)
+from akasa.state import get_all_workspace_ids, is_extension_enabled
+from akasa.workers.scratch import (
+    open_job_output,
+    register_ephemeral_artifact,
+    sweep_ephemeral_artifacts as _sweep_ephemeral_artifacts_impl,
+)
+
+set_job_output_opener(open_job_output)
 
 class ChainStepSchema(TypedDict, total=False):
     id: str
@@ -505,6 +519,27 @@ def cancel_job(job_id, workspace_id=None):
     conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
     conn.commit()
 
+def cancel_immediate_job(job_id, workspace_id=None) -> bool:
+    """Cancels a pending or processing immediate job; kills process tree only for processing jobs."""
+    if not job_id:
+        return False
+    wid = workspace_id or sniff_tenant_id() or "default"
+    conn = get_connection("workers", workspace_id=wid)
+    row = conn.execute("SELECT status FROM immediate_jobs WHERE id=?", (job_id,)).fetchone()
+    if not row or row["status"] not in ("pending", "processing"):
+        return False
+    prev_status = row["status"]
+    cur = conn.execute(
+        "UPDATE immediate_jobs SET status='cancelled', status_message='Cancelled.', updated_at=? WHERE id=? AND status IN ('pending', 'processing')",
+        (time.time(), job_id),
+    )
+    conn.commit()
+    if cur.rowcount == 0:
+        return False
+    if prev_status == "processing":
+        mark_job_cancelled(job_id)
+    return True
+
 def pause_job(job_id, workspace_id=None):
     """Freezes a scheduled job in the Metronome ledger without deleting its record."""
     if not workspace_id:
@@ -541,6 +576,8 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
     """Drops a task directly into the active ThreadPoolExecutor and logs its lifecycle for UI polling."""
     if _shutdown_event.is_set():
         return False
+    if _executor is None or _interactive_executor is None:
+        start_workers()
 
     workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id)
     if coalesce == "args":
@@ -579,8 +616,6 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
     with _active_job_lock:
         _active_job_events[(workspace_id, job_id)] = threading.Event()
     if not _shutdown_event.is_set():
-        if _executor is None or _interactive_executor is None:
-            start_workers()
         target_pool = _interactive_executor if (not is_dag_or_chain and job_category == "ui_blocking") else _executor
         try:
             target_pool.submit(_execute_immediate_job, job_id, ext_name, callback_name, args_json, workspace_id)
@@ -681,7 +716,13 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
     step_msg = None
     step_artifact = {}
 
-    if not is_extension_enabled(ext_name, target_ws):
+    pre_row = get_connection("workers", workspace_id=target_ws).execute(
+        "SELECT status FROM immediate_jobs WHERE id=?", (job_id,)
+    ).fetchone()
+    was_cancelled = bool(is_job_cancelled(job_id) or (pre_row and pre_row["status"] == "cancelled"))
+    if was_cancelled:
+        step_msg = "Cancelled."
+    elif not is_extension_enabled(ext_name, target_ws):
         step_error = f"Extension '{ext_name}' is disabled in workspace '{target_ws}'."
         print(f"⚠️ [Worker] {step_error}")
     elif func:
@@ -699,9 +740,11 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
             elif isinstance(result, dict):
                 step_msg = result.get('message')
                 step_artifact = result.get('artifact', {})
-                # Allows the current step to inject data into the downstream pipeline
                 if 'next_kwargs' in result:
                     kwargs.update(result['next_kwargs'])
+        except JobCancelledError:
+            was_cancelled = True
+            step_msg = "Cancelled."
         except Exception as e:
             err_trace = traceback.format_exc()
             print(f"❌ [Worker] Immediate Job {job_id} failed on workspace [{target_ws}]:\n{err_trace}")
@@ -851,61 +894,21 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
         if next_job_id:
             artifact['next_job_id'] = next_job_id
         msg = step_msg or current['status_message']
-        if step_error:
+        if was_cancelled or is_job_cancelled(job_id) or current['status'] == 'cancelled':
+            update_immediate_job_status(job_id, 'cancelled', msg or 'Cancelled.', artifact, target_ws)
+        elif step_error:
             update_immediate_job_status(job_id, 'failed', f"Error: {step_error}", artifact, target_ws)
         else:
             update_immediate_job_status(job_id, 'completed', msg, artifact, target_ws)
+    clear_job_cancelled(job_id)
     with _active_job_lock:
         ev = _active_job_events.pop((target_ws, job_id), None)
         if ev:
             ev.set()
     close_thread_connections()
-def register_ephemeral_artifact(filepath, owner, ttl_seconds, workspace_id="default"):
-    conn = get_connection("workers", workspace_id=workspace_id)
-    now = time.time()
-    art_id = str(uuid.uuid4())
-    conn.execute(
-        "INSERT INTO ephemeral_artifacts (id, filepath, module_owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
-        (art_id, filepath, owner, now, now + ttl_seconds)
-    )
-    conn.commit()
-
 def sweep_ephemeral_artifacts(workspace_id="default"):
-    """Sweeps and deletes expired temporary files and old immediate jobs."""
-    conn = get_connection("workers", workspace_id=workspace_id)
-    now = time.time()
-    # 1. Sweep Ephemeral Artifacts
-    cursor = conn.execute("SELECT id, filepath FROM ephemeral_artifacts WHERE expires_at < ?", (now,))
-    for row in cursor.fetchall():
-        try:
-            if os.path.exists(row['filepath']):
-                execute_vfs_delete(workspace_id, row['filepath'])
-            conn.execute("DELETE FROM ephemeral_artifacts WHERE id=?", (row['id'],))
-        except Exception as e:
-            print(f"⚠️ Failed to garbage collect ephemeral artifact {row['filepath']}: {e}")
-    # 2. Sweep Old Immediate Jobs, VFS Event Logs (> 24 hours), & Orphaned DAG Coordinators (> 1 hour)
-    cutoff = now - 86400
-    conn.execute("DELETE FROM immediate_jobs WHERE updated_at < ? AND status IN ('completed', 'failed')", (cutoff,))
-    conn.execute("DELETE FROM vfs_event_log WHERE timestamp < ?", (cutoff,))
-    conn.commit()
-    with _dag_lock:
-        stale_dags = [k for k, v in _dag_coordinators.items() if now - v.get("created_at", now) > 3600]
-        for k in stale_dags:
-            _dag_coordinators.pop(k, None)
-
-    # 3. Sweep Old Database Corruption Dumps (> 7 days)
-    try:
-        cfg_path, _ = get_workspace_physics(workspace_id)
-        db_base = Path(cfg_path).parent.joinpath("cache", "db")
-        if db_base.exists() and db_base.is_dir():
-            seven_days_ago = now - (7 * 86400)
-            for corrupt_file in db_base.rglob("*.db.corrupt_*"):
-                if corrupt_file.is_file() and corrupt_file.stat().st_mtime < seven_days_ago:
-                    os.remove(corrupt_file.as_posix())
-    except Exception as e:
-        print(f"⚠️ Failed to garbage collect old corrupt database dumps: {e}")
-
-    reclaim_process_memory()
+    """Sweeps and deletes expired temporary files/directories and old immediate jobs."""
+    _sweep_ephemeral_artifacts_impl(workspace_id=workspace_id, dag_coordinators=_dag_coordinators, dag_lock=_dag_lock)
 
 register_callback("workers", "sweep_ephemeral_artifacts", sweep_ephemeral_artifacts)
 
@@ -1094,8 +1097,9 @@ def _quiesce_background_workers(join_timeout: float = 5.0) -> None:
 
 
 def reset() -> None:
-    """Quiesces background workers, then clears initialized workspace schema watermarks and active DAG state for isolated test harnesses."""
+    """Quiesces background workers, resets process cancellation state, and clears workspace schema watermarks."""
     _quiesce_background_workers()
+    _reset_process_state()
     with _SCHEMA_INIT_LOCK:
         _INITIALIZED_WORKSPACES.clear()
     with _dag_lock:

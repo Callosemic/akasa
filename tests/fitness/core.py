@@ -5,7 +5,8 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 KERNEL_DIR = PROJECT_ROOT / "akasa"
 # credentials.py writes its own files: it must work when the VFS pipeline cannot start (CREDENTIALS_STDLIB_ONLY).
-VFS_WRITE_WHITELIST = ["vfs.py", "db.py", "state.py", "context.py", "utils.py", "__init__.py", "credentials.py"]
+# scratch.py is the one module outside vfs.py allowed raw writes, and only inside job-owned folders.
+VFS_WRITE_WHITELIST = ["vfs.py", "db.py", "state.py", "context.py", "utils.py", "__init__.py", "credentials.py", "scratch.py"]
 SQLITE_WHITELIST = ["db.py"]
 FLASK_TRANSPORT_WHITELIST = ["__init__.py", "extension.py"]
 
@@ -24,6 +25,7 @@ KERNEL_RING_MAP = {
     "workers": 3,
     "sync": 3,
     "auth": 4,
+    "settings": 4,
     "extension": 4,
 }
 

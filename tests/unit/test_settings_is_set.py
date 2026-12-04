@@ -9,7 +9,8 @@ from cryptography.fernet import Fernet
 
 import akasa
 import akasa.utils as akasa_utils
-from akasa.extension import AkasaExtension, SettingsManager, get_registered_capabilities, get_registered_settings_schemas
+from akasa.extension import AkasaExtension, get_registered_capabilities
+from akasa.settings import SettingsManager, get_registered_settings_schemas
 from akasa.utils import get_daemon_host_config_path, save_json_config
 from akasa.vfs import sync_vfs_barrier
 

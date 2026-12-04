@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -12,14 +13,27 @@ import akasa
 import akasa.utils as akasa_utils
 from akasa.db import get_connection
 from akasa.extension import AkasaExtension
+from akasa.process import _CANCELLED_JOB_IDS, execute_binary
 from akasa.workers import (
     _execute_immediate_job,
     _execute_job,
     _init_worker_schema,
+    cancel_immediate_job,
     pause_job,
     register_callback,
+    submit_immediate_job,
     submit_one_shot_job,
+    sweep_ephemeral_artifacts,
     validate_dag_chain_kwargs,
+    wait_for_jobs,
+)
+from akasa.vfs import mount_volume
+from akasa.workers.scratch import (
+    create_scratch_dir,
+    open_job_output,
+    read_file_range,
+    remove_scratch_dir,
+    write_scratch_files,
 )
 
 
@@ -327,6 +341,295 @@ class TestAkasaWorkerContracts(unittest.TestCase):
         row = fresh_conn.execute("SELECT status, status_message FROM immediate_jobs WHERE id=?", ("imm_456",)).fetchone()
         self.assertEqual(row["status"], "failed")
         self.assertIn("disabled", row["status_message"].lower())
+
+    def test_cancel_pending_immediate_job(self):
+        """cancel_immediate_job marks a pending immediate job cancelled and prevents its callback from running."""
+        ran = []
+        register_callback("contract_test", "never_run_task", lambda **kwargs: ran.append(True))
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        now = time.time()
+        conn.execute(
+            "INSERT OR REPLACE INTO immediate_jobs (id, ext_name, callback_name, status, created_at, updated_at) VALUES (?, ?, ?, 'pending', ?, ?)",
+            ("imm_pend_1", "contract_test", "never_run_task", now, now),
+        )
+        conn.commit()
+        self.assertTrue(cancel_immediate_job("imm_pend_1", workspace_id=self.workspace_id))
+        self.assertNotIn("imm_pend_1", _CANCELLED_JOB_IDS)
+        _execute_immediate_job("imm_pend_1", "contract_test", "never_run_task", "{}", self.workspace_id)
+        self.assertEqual(ran, [], "Cancelled pending job callback must never run")
+        row = get_connection("workers", workspace_id=self.workspace_id).execute(
+            "SELECT status FROM immediate_jobs WHERE id=?", ("imm_pend_1",)
+        ).fetchone()
+        self.assertEqual(row["status"], "cancelled")
+
+    @unittest.skipUnless(os.name == "posix", "process groups are POSIX-specific here")
+    def test_cancel_processing_immediate_job_kills_tree(self):
+        """cancel_immediate_job on a processing job kills its process tree and marks it cancelled."""
+        pid_file = self.root_path / "grandchild.pid"
+        started = threading.Event()
+
+        def _spawning_worker(**kwargs):
+            started.set()
+            execute_binary(
+                ["bash", "-c", f"sleep 30 & echo $! > {pid_file.as_posix()}; wait"],
+                cwd=self.root_path.as_posix(),
+                timeout=30,
+            )
+
+        register_callback("contract_test", "spawn_tree_task", _spawning_worker)
+        jid = submit_immediate_job("imm_tree_1", "contract_test", "spawn_tree_task", "{}", workspace_id=self.workspace_id)
+        self.assertTrue(started.wait(timeout=3))
+        deadline = time.time() + 3.0
+        while time.time() < deadline and not (pid_file.exists() and pid_file.read_text(encoding="utf-8").strip()):
+            time.sleep(0.03)
+        self.assertTrue(pid_file.exists(), "Grandchild pid file was not written")
+        gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
+        try:
+            self.assertTrue(cancel_immediate_job(jid, workspace_id=self.workspace_id))
+            self.assertTrue(wait_for_jobs(self.workspace_id, job_id=jid, timeout=5.0))
+            row = get_connection("workers", workspace_id=self.workspace_id).execute(
+                "SELECT status FROM immediate_jobs WHERE id=?", (jid,)
+            ).fetchone()
+            self.assertEqual(row["status"], "cancelled")
+            alive_deadline = time.time() + 3.0
+            alive = True
+            while time.time() < alive_deadline:
+                try:
+                    os.kill(gc_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                time.sleep(0.05)
+            self.assertFalse(alive, "Grandchild process survived cancel_immediate_job")
+        finally:
+            try:
+                os.kill(gc_pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def test_cancel_claimed_before_spawn_starts_nothing(self):
+        """A cancel arriving after a job is claimed but before spawning starts no child process."""
+        entered = threading.Event()
+        proceed = threading.Event()
+        marker = self.root_path / "should_not_exist.txt"
+
+        def _gated_worker(**kwargs):
+            entered.set()
+            proceed.wait(timeout=3)
+            execute_binary(["bash", "-c", f"echo ran > {marker.as_posix()}"], cwd=self.root_path.as_posix(), timeout=5)
+
+        register_callback("contract_test", "gated_spawn", _gated_worker)
+        jid = submit_immediate_job("imm_gate_1", "contract_test", "gated_spawn", "{}", workspace_id=self.workspace_id)
+        self.assertTrue(entered.wait(timeout=3))
+        cancelled = cancel_immediate_job(jid, workspace_id=self.workspace_id)
+        proceed.set()
+        self.assertTrue(wait_for_jobs(self.workspace_id, job_id=jid, timeout=5.0))
+        self.assertFalse(marker.exists(), "Child process must not spawn after job was cancelled")
+        self.assertTrue(cancelled)
+
+    def test_cancel_finished_immediate_job_is_noop(self):
+        """Guard: cancel_immediate_job on a completed immediate job returns False and leaves status unchanged."""
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        now = time.time()
+        conn.execute(
+            "INSERT OR REPLACE INTO immediate_jobs (id, ext_name, callback_name, status, created_at, updated_at) VALUES (?, ?, ?, 'completed', ?, ?)",
+            ("imm_done_1", "contract_test", "plain_task", now, now),
+        )
+        conn.commit()
+        self.assertFalse(cancel_immediate_job("imm_done_1", workspace_id=self.workspace_id))
+        row = get_connection("workers", workspace_id=self.workspace_id).execute(
+            "SELECT status FROM immediate_jobs WHERE id=?", ("imm_done_1",)
+        ).fetchone()
+        self.assertEqual(row["status"], "completed")
+
+    def test_sweep_prunes_cancelled_jobs_and_expired_scratch_dirs(self):
+        """sweep_ephemeral_artifacts prunes old cancelled immediate jobs and expired scratch directories."""
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        old_ts = time.time() - 90000
+        conn.execute(
+            "INSERT OR REPLACE INTO immediate_jobs (id, ext_name, callback_name, status, created_at, updated_at) VALUES (?, ?, ?, 'cancelled', ?, ?)",
+            ("imm_old_cancel", "contract_test", "plain_task", old_ts, old_ts),
+        )
+        expired_dir = self.root_path / "expired_scratch"
+        expired_dir.mkdir()
+        (expired_dir / "file.txt").write_text("x", encoding="utf-8")
+        conn.execute(
+            "INSERT INTO ephemeral_artifacts (id, filepath, module_owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("eph_dir_1", expired_dir.as_posix(), "scratch_owner", old_ts, old_ts + 10),
+        )
+        conn.commit()
+        sweep_ephemeral_artifacts(workspace_id=self.workspace_id)
+        row = get_connection("workers", workspace_id=self.workspace_id).execute(
+            "SELECT id FROM immediate_jobs WHERE id=?", ("imm_old_cancel",)
+        ).fetchone()
+        self.assertIsNone(row, "Old cancelled immediate_jobs row must be pruned")
+        self.assertFalse(expired_dir.exists(), "Expired scratch directory must be removed")
+
+    def test_running_job_scratch_dir_not_swept(self):
+        """A scratch directory whose TTL outlasts the run cap survives sweep_ephemeral_artifacts."""
+        src = self.root_path / "src_repo"
+        src.mkdir()
+        (src / "app.py").write_text("x = 1\n", encoding="utf-8")
+        scratch = self.control_dir / "cache" / "active_scratch"
+        create_scratch_dir(
+            scratch.as_posix(),
+            {"src_repo": src.as_posix()},
+            ttl_seconds=3600,
+            owner="active_run",
+            workspace_id=self.workspace_id,
+        )
+        sweep_ephemeral_artifacts(workspace_id=self.workspace_id)
+        self.assertTrue((scratch / "src_repo" / "app.py").is_file())
+        remove_scratch_dir(scratch.as_posix(), workspace_id=self.workspace_id)
+        self.assertFalse(scratch.exists())
+
+    def test_scratch_copy_exact_exclusions_and_neighbourhood_links(self):
+        """create_scratch_dir excludes .ctrl but keeps .ctrl-data, and links sibling entries."""
+        parent = self.root_path / "workspace_parent"
+        repo = parent / "app_repo"
+        sibling = parent / "peer_pkg"
+        (repo / ".ctrl").mkdir(parents=True)
+        (repo / ".ctrl" / "secret.txt").write_text("no", encoding="utf-8")
+        (repo / ".ctrl-data").mkdir(parents=True)
+        (repo / ".ctrl-data" / "keep.md").write_text("yes", encoding="utf-8")
+        sibling.mkdir(parents=True)
+        (sibling / "marker.py").write_text("OK = True\n", encoding="utf-8")
+
+        scratch = self.control_dir / "cache" / "scratch_neigh"
+        create_scratch_dir(
+            scratch.as_posix(),
+            {"app_repo": repo.as_posix()},
+            exclude_names=(".ctrl", ".git"),
+            link_siblings_of=parent.as_posix(),
+            workspace_id=self.workspace_id,
+        )
+        self.assertFalse((scratch / "app_repo" / ".ctrl").exists())
+        self.assertTrue((scratch / "app_repo" / ".ctrl-data" / "keep.md").is_file())
+        self.assertTrue((scratch / "peer_pkg" / "marker.py").is_file())
+        write_scratch_files(scratch.as_posix(), {"app_repo/new.py": "VAL = 1\n"})
+        self.assertEqual((scratch / "app_repo" / "new.py").read_text(encoding="utf-8"), "VAL = 1\n")
+
+    def test_read_file_range_reads_by_byte_offset(self):
+        """read_file_range reads incrementally by byte offset inside an active job folder."""
+        job_dir = self.control_dir / "cache" / "job_range_1"
+        create_scratch_dir(job_dir.as_posix(), {}, owner="log_test", workspace_id=self.workspace_id)
+        log_file = job_dir / "sample.log"
+        log_file.write_text("alpha\nbeta\ngamma\n", encoding="utf-8")
+        chunk1, off1, total1 = read_file_range(log_file.as_posix(), workspace_id=self.workspace_id, offset=0, max_bytes=6)
+        chunk2, off2, total2 = read_file_range(log_file.as_posix(), workspace_id=self.workspace_id, offset=off1, max_bytes=64)
+        self.assertEqual(chunk1, "alpha\n")
+        self.assertEqual(chunk2, "beta\ngamma\n")
+        self.assertEqual(off2, total1)
+        self.assertEqual(total1, total2)
+
+    def test_read_file_range_handles_split_utf8_boundary_and_invalid_bytes(self):
+        """read_file_range handles 2-byte char with max_bytes=1, invalid UTF-8 bytes, and 1-byte step parity."""
+        job_dir = self.control_dir / "cache" / "job_utf8_1"
+        create_scratch_dir(job_dir.as_posix(), {}, owner="log_test", workspace_id=self.workspace_id)
+
+        single_char = job_dir / "e.log"
+        single_char.write_text("é", encoding="utf-8")
+        t1, o1, tot1 = read_file_range(single_char.as_posix(), workspace_id=self.workspace_id, offset=0, max_bytes=1)
+        self.assertEqual((t1, o1, tot1), ("é", 2, 2))
+
+        bad_file = job_dir / "bad.log"
+        bad_file.write_bytes(b"abc\xffdef")
+        t_bad, o_bad, tot_bad = read_file_range(bad_file.as_posix(), workspace_id=self.workspace_id, offset=3, max_bytes=1)
+        self.assertEqual(t_bad, "\ufffd")
+        self.assertEqual(o_bad, 4)
+        self.assertEqual(tot_bad, 7)
+
+        mixed = job_dir / "mixed.log"
+        raw_bytes = "aé🚀".encode("utf-8") + b"\xffz"
+        mixed.write_bytes(raw_bytes)
+        parts, pos = [], 0
+        while pos < len(raw_bytes):
+            chunk, nxt, _ = read_file_range(mixed.as_posix(), workspace_id=self.workspace_id, offset=pos, max_bytes=1)
+            self.assertGreater(nxt, pos)
+            parts.append(chunk)
+            pos = nxt
+        self.assertEqual("".join(parts), raw_bytes.decode("utf-8", errors="replace"))
+
+    def test_read_file_range_refuses_outside_and_control_credentials(self):
+        """read_file_range refuses paths outside active job folders, including control-dir credentials."""
+        auth_dir = self.control_dir / "auth"
+        auth_dir.mkdir(parents=True, exist_ok=True)
+        tok = auth_dir / "session_token"
+        tok.write_text("secret-token", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            read_file_range(tok.as_posix(), workspace_id=self.workspace_id, offset=0, max_bytes=64)
+
+    def test_create_and_remove_scratch_dir_refuse_outside_cache(self):
+        """Carry-over Item 5: create_scratch_dir and remove_scratch_dir refuse paths outside tenant cache."""
+        outside_dir = self.root_path / "precious_user_dir"
+        outside_dir.mkdir()
+        precious = outside_dir / "keep.txt"
+        precious.write_text("do not delete", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            create_scratch_dir(outside_dir.as_posix(), {}, workspace_id=self.workspace_id)
+        with self.assertRaises(PermissionError):
+            remove_scratch_dir(outside_dir.as_posix(), workspace_id=self.workspace_id)
+        self.assertTrue(precious.is_file())
+
+    def test_expired_job_folder_refused_by_open_and_read_range(self):
+        """An expired job folder in ephemeral_artifacts is refused by both open_job_output and read_file_range."""
+        expired_dir = self.control_dir / "cache" / "expired_job_folder"
+        expired_dir.mkdir(parents=True, exist_ok=True)
+        log_file = expired_dir / "out.log"
+        log_file.write_text("stale", encoding="utf-8")
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        old_ts = time.time() - 600
+        conn.execute(
+            "INSERT INTO ephemeral_artifacts (id, filepath, module_owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("eph_exp_1", expired_dir.as_posix(), "job_owner", old_ts, old_ts + 10),
+        )
+        conn.commit()
+        with self.assertRaises(PermissionError):
+            open_job_output(log_file.as_posix(), workspace_id=self.workspace_id)
+        with self.assertRaises(PermissionError):
+            read_file_range(log_file.as_posix(), workspace_id=self.workspace_id, offset=0, max_bytes=32)
+
+    def test_read_file_range_accepts_mounted_vfs_uri(self):
+        """read_file_range accepts a vfs:// URI on a mounted volume."""
+        repo_dir = self.root_path / "mounted_repo"
+        repo_dir.mkdir(parents=True, exist_ok=True)
+        (repo_dir / "note.txt").write_text("hello mounted vfs", encoding="utf-8")
+        mount_volume(self.workspace_id, "vfs", "mounted_repo", repo_dir.as_posix())
+        text, next_off, total = read_file_range("vfs://mounted_repo/note.txt", workspace_id=self.workspace_id, offset=0, max_bytes=64)
+        self.assertEqual(text, "hello mounted vfs")
+        self.assertEqual(next_off, total)
+
+    @unittest.skipUnless(os.name == "posix", "directory symlinks tested on POSIX")
+    def test_sweep_unlinks_expired_symlink_dir_without_removing_target(self):
+        """sweep_ephemeral_artifacts unlinks an expired symlink to a folder without touching the target folder."""
+        real_target = self.root_path / "real_target_dir"
+        real_target.mkdir(parents=True, exist_ok=True)
+        keep_file = real_target / "keep.txt"
+        keep_file.write_text("safe", encoding="utf-8")
+        sym_dir = self.control_dir / "cache" / "expired_symlink_dir"
+        os.symlink(real_target.as_posix(), sym_dir.as_posix(), target_is_directory=True)
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        old_ts = time.time() - 600
+        conn.execute(
+            "INSERT INTO ephemeral_artifacts (id, filepath, module_owner, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            ("eph_sym_1", sym_dir.as_posix(), "sym_owner", old_ts, old_ts + 10),
+        )
+        conn.commit()
+        sweep_ephemeral_artifacts(workspace_id=self.workspace_id)
+        self.assertFalse(sym_dir.exists() or sym_dir.is_symlink())
+        self.assertTrue(keep_file.is_file(), "Symlink target directory must remain intact")
+
+    def test_remove_scratch_dir_deletes_ephemeral_row(self):
+        """remove_scratch_dir deletes both the folder on disk and its ephemeral_artifacts row."""
+        scratch = self.control_dir / "cache" / "to_remove_scratch"
+        create_scratch_dir(scratch.as_posix(), {}, owner="rem_test", workspace_id=self.workspace_id)
+        conn = get_connection("workers", workspace_id=self.workspace_id)
+        before = conn.execute("SELECT id FROM ephemeral_artifacts WHERE filepath=?", (scratch.as_posix(),)).fetchone()
+        self.assertIsNotNone(before)
+        remove_scratch_dir(scratch.as_posix(), workspace_id=self.workspace_id)
+        self.assertFalse(scratch.exists())
+        after = conn.execute("SELECT id FROM ephemeral_artifacts WHERE filepath=?", (scratch.as_posix(),)).fetchone()
+        self.assertIsNone(after, "remove_scratch_dir must delete its ephemeral_artifacts row")
 
 
 if __name__ == "__main__":

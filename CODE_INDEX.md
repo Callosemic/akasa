@@ -110,11 +110,8 @@ akasa/
 │   ├── extension.py                # Ring 4: Extension SDK context wrappers, SettingsManager, and JobManager
 │   │   ├── def extension_auth(ext_name) # HTTP route decorator verifying that ext_name is enabled in the target workspace.
 │   │   ├── class SettingsUpdateResponse(TypedDict) # Response schema returned on extension settings mutation.
-│   │   ├── class JobManager        # Extension-scoped background worker and lifecycle management interface.
+│   │   ├── class JobManager        # [stale?] Extension-scoped background worker and lifecycle management interface.
 │   │   ├── def get_registered_capabilities() # Returns a shallow copy of the global transport-agnostic capability registry.
-│   │   ├── def get_registered_settings_schemas(workspace_id) # Evaluates and returns all registered declarative settings schemas for the target workspace.
-│   │   ├── class SettingsManager   # Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes.
-│   │   ├── class StoreManager      # Scoped key-value JSON persistence manager for extension data.
 │   │   ├── class DatabaseWrapper   # Lightweight ORM/CRUD wrapper for centralized SQLite access.
 │   │   ├── class ExtensionContext  # Pre-scoped context object injected into all SDK routes.
 │   │   └── class AkasaExtension    # Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations for kernel extensions.
@@ -134,9 +131,19 @@ akasa/
 │   ├── merge.py                    # The three-way text merge, rewritten as one algorithm that also exists line for line in sutram's JavaScript (issue #18).
 │   │   └── def three_way_merge_text(base_text, disk_text, incoming_text) # Deterministic 3-Way Text Merger (Base -> Disk vs. Base -> Incoming).
 │   ├── process.py                  # Volume-sandboxed process manager and execution wrapper
-│   │   ├── def execute_binary(cmd, cwd, env, check, ...) # Universal binary execution wrapper resolving PATH, venv and module CLI fallbacks; strips the boot token, passes shell commands through as written, and kills the whole process tree on timeout.
+│   │   ├── def set_job_output_opener(opener_fn) # DI Interface: binds the job-owned output file opener without creating a process <-> workers import cycle.
+│   │   ├── class JobCancelledError(RuntimeError) # Raised when an immediate job is cancelled before or during child process execution.
+│   │   ├── def mark_job_cancelled(job_id) # Marks job_id as cancelled and kills any active child process tree registered under it.
+│   │   ├── def is_job_cancelled(job_id) # [comment required]
+│   │   ├── def clear_job_cancelled(job_id) # [comment required]
+│   │   ├── def reset()             # Clears active job-process tracking and cancelled job IDs for isolated test harnesses.
+│   │   ├── def execute_binary(cmd, cwd, env, check, ...) # [stale?] Universal binary execution wrapper resolving PATH, venv and module CLI fallbacks; strips the boot token, passes shell commands through as written, and kills the whole process tree on timeout.
 │   │   └── class ProcessManager    # Volume-sandboxed subprocess runner enforcing workspace directory boundaries.
 │   ├── py.typed                    # PEP 561 marker for static typing compliance
+│   ├── settings.py                 # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
+│   │   ├── def get_registered_settings_schemas(workspace_id) # Evaluates and returns all registered declarative settings schemas for the target workspace.
+│   │   ├── class SettingsManager   # Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes.
+│   │   └── class StoreManager      # Scoped key-value JSON persistence manager for extension data.
 │   ├── state.py                    # Ring 2: Workspace physics, extension enablement, and causal parsed-object JSON configuration cache
 │   │   ├── def heal_daemon_config_files(remove_legacy_system_json) # Kernel-level daemon config healer: Synchronizes any legacy system.json into workspaces.json and host.json.
 │   │   ├── def get_system_index_path() # Returns the canonical path to the daemon's workspaces.json routing index.
@@ -203,30 +210,39 @@ akasa/
 │   │   ├── class VFSTransaction    # Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations are never buffered and go to the host handler at once.
 │   │   └── class MemoryVFSTransaction(VFSTransaction) # Canonical in-memory VFSTransaction backed by a dict (`files`), implementing the full VFS contract without disk I/O.
 │   └── workers/                    # Metronome worker engine and job ledger
-│       └── __init__.py             # Metronome worker engine, task scheduler, and job ledger
-│           ├── class ChainStepSchema(TypedDict) # Specification schema for an execution step in a worker chain.
-│           ├── class ChainStepArtifact(TypedDict) # Standard output envelope returned by a worker chain step.
-│           ├── def resolve_dag_chain(ctx, hook_name) # Generic Akasa DAG Orchestrator.
-│           ├── def validate_worker_kwargs(ext_name, callback_name, kwargs, allow_extra) # Synchronously validates worker keyword arguments against the registered function signature and type annotations, and verifies strict JSON se...
-│           ├── def validate_dag_chain_kwargs(steps, kwargs) # Validates shared pipeline kwargs across all steps in a DAG chain.
-│           ├── def start_dag_chain(steps, workspace_id, on_complete_hook, job_category, **kwargs) # Parallel-capable DAG Chain Coordinator.
-│           ├── def run_parallel(fn, items, max_workers) # Executes `fn(item)` across `items` using the shared bounded Akasa I/O ThreadPoolExecutor with contextvars propagation and deterministically closes thread-local SQLite co...
-│           ├── def wait_for_jobs(workspace_id, prefix, job_id, timeout) # Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses.
-│           ├── def register_callback(ext_name, callback_name, func, raw_func) # Extensions register their background functions here to be triggered by the Metronome.
-│           ├── def submit_job(job_id, ext_name, callback_name, interval_ms, ...) # Schedules a recurring background task in the SQLite Ledger.
-│           ├── def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, ...) # Schedules a one-time delayed task.
-│           ├── def cancel_job(job_id, workspace_id) # Cancels and removes a scheduled background job from the Metronome ledger.
-│           ├── def pause_job(job_id, workspace_id) # Freezes a scheduled job in the Metronome ledger without deleting its record.
-│           ├── def resume_job(job_id, workspace_id, reset_timer) # Restores a paused job to pending status, optionally recalculating next_run_at.
-│           ├── def submit_immediate_job(job_id, ext_name, callback_name, args_json, ...) # Drops a task directly into the active ThreadPoolExecutor and logs its lifecycle for UI polling.
-│           ├── def update_immediate_job_meta(job_id, meta_dict, workspace_id) # Helper for workers to safely update discrete metrics without altering stream status.
-│           ├── def update_immediate_job_status(job_id, status, message, artifact, ...) # Helper for workers to update their streaming status.
+│       ├── __init__.py             # Metronome worker engine, task scheduler, and job ledger
+│       │   ├── class ChainStepSchema(TypedDict) # Specification schema for an execution step in a worker chain.
+│       │   ├── class ChainStepArtifact(TypedDict) # Standard output envelope returned by a worker chain step.
+│       │   ├── def resolve_dag_chain(ctx, hook_name) # Generic Akasa DAG Orchestrator.
+│       │   ├── def validate_worker_kwargs(ext_name, callback_name, kwargs, allow_extra) # Synchronously validates worker keyword arguments against the registered function signature and type annotations, and verifies strict JSON se...
+│       │   ├── def validate_dag_chain_kwargs(steps, kwargs) # Validates shared pipeline kwargs across all steps in a DAG chain.
+│       │   ├── def start_dag_chain(steps, workspace_id, on_complete_hook, job_category, **kwargs) # Parallel-capable DAG Chain Coordinator.
+│       │   ├── def run_parallel(fn, items, max_workers) # Executes `fn(item)` across `items` using the shared bounded Akasa I/O ThreadPoolExecutor with contextvars propagation and deterministically closes thread-local SQLite co...
+│       │   ├── def wait_for_jobs(workspace_id, prefix, job_id, timeout) # Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses.
+│       │   ├── def register_callback(ext_name, callback_name, func, raw_func) # Extensions register their background functions here to be triggered by the Metronome.
+│       │   ├── def submit_job(job_id, ext_name, callback_name, interval_ms, ...) # Schedules a recurring background task in the SQLite Ledger.
+│       │   ├── def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, ...) # Schedules a one-time delayed task.
+│       │   ├── def cancel_job(job_id, workspace_id) # Cancels and removes a scheduled background job from the Metronome ledger.
+│       │   ├── def cancel_immediate_job(job_id, workspace_id) # [stale?] 1b stub: cancels a pending or processing immediate job and kills its process tree.
+│       │   ├── def pause_job(job_id, workspace_id) # Freezes a scheduled job in the Metronome ledger without deleting its record.
+│       │   ├── def resume_job(job_id, workspace_id, reset_timer) # Restores a paused job to pending status, optionally recalculating next_run_at.
+│       │   ├── def submit_immediate_job(job_id, ext_name, callback_name, args_json, ...) # [stale?] Drops a task directly into the active ThreadPoolExecutor and logs its lifecycle for UI polling.
+│       │   ├── def update_immediate_job_meta(job_id, meta_dict, workspace_id) # Helper for workers to safely update discrete metrics without altering stream status.
+│       │   ├── def update_immediate_job_status(job_id, status, message, artifact, ...) # Helper for workers to update their streaming status.
+│       │   ├── def sweep_ephemeral_artifacts(workspace_id) # [stale?] Sweeps and deletes expired temporary files and old immediate jobs.
+│       │   ├── def get_active_pipeline_modules(workspace_id) # Fast, single-query helper returning active_modules, pending_modules, and is_pipeline_active without scanning vfs_event_log or firing manifes...
+│       │   ├── def reset()         # [stale?] Resets Metronome worker state for isolated test harnesses.
+│       │   ├── def start_workers(**kwargs) # Starts the Metronome scheduler loop and worker thread pools.
+│       │   └── def stop_workers(**kwargs) # Stops the Metronome loop and terminates worker thread pools.
+│       └── scratch.py              # 1b stubs for domain-neutral job scratch directory helpers and ranged file reads.
 │           ├── def register_ephemeral_artifact(filepath, owner, ttl_seconds, workspace_id) # Registers a temporary file for automatic TTL garbage collection.
-│           ├── def sweep_ephemeral_artifacts(workspace_id) # Sweeps and deletes expired temporary files and old immediate jobs.
-│           ├── def get_active_pipeline_modules(workspace_id) # Fast, single-query helper returning active_modules, pending_modules, and is_pipeline_active without scanning vfs_event_log or firing manifes...
-│           ├── def reset()         # Resets Metronome worker state for isolated test harnesses.
-│           ├── def start_workers(**kwargs) # Starts the Metronome scheduler loop and worker thread pools.
-│           └── def stop_workers(**kwargs) # Stops the Metronome loop and terminates worker thread pools.
+│           ├── def sweep_ephemeral_artifacts(workspace_id, dag_coordinators, dag_lock) # [stale?] Sweeps and deletes expired temporary files/directories and old immediate jobs (including cancelled).
+│           ├── def open_job_output(path, workspace_id) # [stale?] Opens a binary write handle strictly inside a directory registered as an ephemeral artifact for workspace_id.
+│           ├── def read_file_range(filepath, workspace_id, offset, max_bytes) # [stale?] 1b stub: reads a UTF-8 file by byte offset, respecting boundary confinement and multi-byte chars.
+│           ├── def write_scratch_file(ext_name, filename, content, ttl_seconds, ...) # Atomically writes a single ephemeral scratch file under cache/<ext>/scratch/ and registers it for TTL cleanup.
+│           ├── def create_scratch_dir(scratch_root, sources) # [stale?] 1b stub: creates a job-owned scratch directory with exact-name exclusions and sibling links.
+│           ├── def write_scratch_files(scratch_root, file_buffers) # [stale?] 1b stub: writes or deletes relative file buffers confined strictly under scratch_root.
+│           └── def remove_scratch_dir(scratch_root, workspace_id) # [stale?] 1b stub: removes a job-owned scratch directory.
 ├── docs/                           # Architectural documentation and standards
 │   ├── 00_index.md                 # Master documentation index
 │   ├── 01_engineering_standards.md # Core engineering standards and audit guardrails
@@ -242,6 +258,7 @@ akasa/
 │       ├── 0013_process_tree_termination_and_verbatim_shell_execution.md # ADR 0013: Process-Tree Termination on Timeout and Verbatim Shell Command Execution
 │       ├── 0014_host_protected_write_policy_and_execution_origin.md # ADR 0014: Host Policy for Protected Writes and Execution Origin
 │       ├── 0015_public_origin_readonly_vfs_bounded_cache_and_baggage.md # ADR 0015: Public-Origin Read-Only VFS Boundary, Ring 0 BoundedCache, ExecutionFrame Baggage Propagation, and MemoryVFSTransaction│       ├── archived/               # Baseline architectural decisions assimilated into kernel
+│       ├── 0016_immediate_job_cancellation_scratch_confinement_and_streaming_output.md # ADR 0016: Immediate-Job Cancellation, Job-Owned Scratch Confinement, Streaming Process Output, and Ring 4 Settings Extraction.
 │       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       │   ├── 0001_domain_agnostic_ioc_and_process_sandboxing.md # ADR 0001: Domain-Agnostic Inversion of Control & Process Sandboxing
 │       │   ├── 0002_thread_safe_caching_sse_bus_and_vfs_barriers.md # ADR 0002: Thread-Safe Caching, SSE Event Bus, and Non-Blocking VFS Barriers
@@ -260,7 +277,7 @@ akasa/
     │   │   ├── def collect_unique_files(directories, extensions) # Walks the given directories and returns each file with a listed extension once, skipping __pycache__.
     │   │   └── def report_violation(rule_name, filepath, line_num, message) # Prints one rule violation with its repo-relative location and counts it.
     │   └── rules_python.py         # AST visitor rules enforcing Tier 1 substrate purity and guardrails
-    │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # AST visitor that checks one kernel module against the Tier 1 substrate rules.
+    │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # [stale?] AST visitor that checks one kernel module against the Tier 1 substrate rules.
     │       └── def check_python_files() # Parses every Python file in the kernel and runs KernelFitnessVisitor over it.
     ├── fitness_functions.py        # CLI executable entry point for fitness validation
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
@@ -281,8 +298,10 @@ akasa/
         │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
         ├── test_kernel_hardening.py # Unit tests for RFC 0048 VFS micro-batching, idempotency, slotted AkasaURI, hook auth caching, and SQLite PRAGMAs
         │   └── class TestAkasaKernelHardening(unittest.TestCase) # Behavioral unit tests for RFC 0048 Akasa Micro-Kernel hardening, VFS idempotency, and system isolation.
+        ├── test_kiemma_isolation.py # 1b failing test for KIEMMA_IMPORT_ISOLATION in akasa's fitness suite (asserts the specific rule name fired).
+        │   └── class TestKiemmaImportIsolation(unittest.TestCase) # Production code in akasa must never import kiemma (any import form).
         ├── test_process_tree_timeout.py # ProcessManager.run() and execute_binary(timeout=...) kill the whole process tree on timeout, and shell commands run as written.
-        │   └── class TestProcessTreeTimeout(unittest.TestCase) # A shell that backgrounds a long sleep leaves nothing running after its timeout.
+        │   └── class TestProcessTreeTimeout(unittest.TestCase) # [stale?] A shell that backgrounds a long sleep leaves nothing running after its timeout.
         ├── test_protected_vfs_targets.py # Tests for host-registered protected VFS targets: whole-segment matching and import-shadowing paths
         │   └── class TestProtectedVfsTargets(unittest.TestCase) # register_protected_vfs_targets protects a module, everything that would shadow it, and nothing else.
         ├── test_protected_write_handler.py # Tests for the protected write handler, confirmed protected writes, and execution-frame origins (defaults, inheritance, jobs)
@@ -297,7 +316,9 @@ akasa/
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd
         │   └── class TestVfsResetDrain(unittest.TestCase) # reset_state() drains queued VFS writes first, so they land under the cwd they were queued for.
         ├── test_worker_contracts.py # Unit tests for signature-driven worker validation, DAG chains, and envelope isolation
-        │   └── class TestAkasaWorkerContracts(unittest.TestCase) # Behavioral tests for worker parameter validation, DAG chains, and envelope isolation.
-        └── test_workers_reset_quiesce.py # Tests that reset_state stops the metronome and job pools so no background thread outlives its sandbox
-            └── class TestWorkersResetQuiesce(unittest.TestCase) # reset_state() stops the metronome and job pools so no background thread outlives its sandbox.
+        │   └── class TestAkasaWorkerContracts(unittest.TestCase) # [stale?] Behavioral tests for worker parameter validation, DAG chains, and envelope isolation.
+        ├── test_workers_reset_quiesce.py # Tests that reset_state stops the metronome and job pools so no background thread outlives its sandbox
+        │   └── class TestWorkersResetQuiesce(unittest.TestCase) # reset_state() stops the metronome and job pools so no background thread outlives its sandbox.
+        └── test_wrapper_cwd.py     # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
+            └── class TestAkasaWrapperCwd(unittest.TestCase) # akasa/tests/run_unit_tests.py collects the same test IDs from tests/ and an unrelated folder.
 ```

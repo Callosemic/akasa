@@ -3,10 +3,8 @@ import re
 import uuid
 import json
 import time
-import shutil
 import inspect
 import traceback
-import threading
 import functools
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Dict, Any, List, TypedDict, Callable
@@ -20,7 +18,6 @@ from akasa.context import (
     sniff_tenant_id,
     get_control_dir_name,
     parse_uri,
-    atomic_write_text,
 )
 from akasa.events import sse_bus
 from akasa.hooks import hooks
@@ -29,10 +26,6 @@ from akasa.vfs import VFSTransaction, _resolve_physical_path, sync_vfs_barrier a
 from akasa.state import (
     load_config,
     get_workspace_physics,
-    get_tenant_control_dir,
-    get_daemon_host_config_path,
-    load_json_config,
-    save_json_config,
     get_active_modules,
     is_extension_enabled,
 )
@@ -47,6 +40,7 @@ from akasa.workers import (
     run_parallel,
     wait_for_jobs,
     cancel_job,
+    cancel_immediate_job,
     pause_job,
     resume_job,
     update_immediate_job_status,
@@ -54,9 +48,19 @@ from akasa.workers import (
     resolve_dag_chain,
     register_callback,
 )
+from akasa.workers.scratch import write_scratch_file
+# Public settings/store symbols re-exported here for akasa's published extension API.
+from akasa.settings import (
+    MASKED_SECRET_SENTINEL,
+    SettingsManager,
+    StoreManager,
+    _REGISTERED_SETTINGS_SCHEMAS,
+    _materialize_schema_node,
+    get_registered_settings_schemas,
+)
 import akasa.auth as _akasa_auth
 import akasa.utils as _akasa_utils
-from akasa.auth import encrypt_secret, decrypt_secret, get_master_key
+from akasa.auth import get_master_key
 
 
 def extension_auth(ext_name: str):
@@ -117,13 +121,7 @@ class JobManager:
 
     def write_scratch(self, filename: str, content: str, ttl_seconds: int = 3600, owner: Optional[str] = None) -> str:
         """Atomically writes an ephemeral scratch buffer inside the tenant cache directory and registers it for TTL cleanup."""
-        control_dir = get_tenant_control_dir(self.workspace_id)
-        scratch_dir = Path(control_dir).joinpath("cache", self.ext_name, "scratch")
-        clean_name = Path(filename).name
-        scratch_file = scratch_dir.joinpath(clean_name).as_posix()
-        atomic_write_text(scratch_file, content)
-        register_ephemeral_artifact(scratch_file, owner or f"{self.ext_name}_scratch", ttl_seconds, workspace_id=self.workspace_id)
-        return scratch_file
+        return write_scratch_file(self.ext_name, filename, content, ttl_seconds=ttl_seconds, owner=owner, workspace_id=self.workspace_id)
 
     def get_ephemerals(self, owner=None) -> List[str]:
         """SDK Helper: Returns all active ephemeral artifact filepaths for the workspace (or specific owner)."""
@@ -265,6 +263,9 @@ class JobManager:
         """SDK Helper: Cancels a scheduled background job in the Metronome ledger."""
         return cancel_job(job_id, workspace_id=self.workspace_id)
 
+    def cancel_immediate(self, job_id) -> bool:
+        return cancel_immediate_job(job_id, workspace_id=self.workspace_id)
+
     def pause(self, job_id):
         """SDK Helper: Freezes a scheduled background job in the Metronome ledger."""
         return pause_job(job_id, workspace_id=self.workspace_id)
@@ -280,11 +281,9 @@ class JobManager:
     def update_meta(self, meta_dict):
         if self.current_job_id:
             update_immediate_job_meta(self.current_job_id, meta_dict, workspace_id=self.workspace_id)
-_REGISTERED_SETTINGS_SCHEMAS = {}
 _CAPABILITY_REGISTRY: Dict[str, Dict[str, Any]] = {}
 _EXTENSION_INSTANCES: Dict[str, "AkasaExtension"] = {}
 _WORKSPACES_MIGRATED = False
-MASKED_SECRET_SENTINEL = "••••••••"
 
 
 def get_registered_capabilities() -> Dict[str, Dict[str, Any]]:
@@ -331,307 +330,7 @@ def _marshal_http_return(result: Any):
     return result
 
 
-def _materialize_schema_node(node: Any, wid: str) -> Any:
-    if callable(node):
-        try:
-            sig = inspect.signature(node)
-            node = node(wid) if len(sig.parameters) >= 1 else node()
-        except Exception:
-            return []
-    if isinstance(node, list):
-        return [_materialize_schema_node(item, wid) for item in node]
-    if isinstance(node, dict):
-        out: Dict[str, Any] = {}
-        for k, v in node.items():
-            if k in ("options", "default") and callable(v):
-                try:
-                    sig = inspect.signature(v)
-                    out[k] = v(wid) if len(sig.parameters) >= 1 else v()
-                except Exception:
-                    out[k] = [] if k == "options" else None
-            elif k in ("item_schema", "fields", "columns") and (isinstance(v, (list, dict)) or callable(v)):
-                out[k] = _materialize_schema_node(v, wid)
-            else:
-                out[k] = v
-        return out
-    return node
 
-
-def get_registered_settings_schemas(workspace_id: Optional[str] = None) -> Dict[str, List[Dict[str, Any]]]:
-    """Evaluates and returns all registered declarative settings schemas for the target workspace."""
-    wid = workspace_id or "default"
-    evaluated: Dict[str, List[Dict[str, Any]]] = {}
-    for ext_id, schema_spec in _REGISTERED_SETTINGS_SCHEMAS.items():
-        try:
-            raw_schema = schema_spec(wid) if callable(schema_spec) else schema_spec
-            evaluated[ext_id] = _materialize_schema_node(raw_schema, wid)
-        except Exception:
-            evaluated[ext_id] = []
-    return evaluated
-
-class SettingsManager:
-    def __init__(self, ext_name, workspace_id, schema=None):
-        self.ext_name = ext_name
-        self.workspace_id = workspace_id
-        self.secrets_filename = "secrets.json"
-        self.workspace_filename = "workspace.settings.json"
-        self.repo_filename = "repo.settings.json"
-        if schema is None:
-            schema = _REGISTERED_SETTINGS_SCHEMAS.get(ext_name)
-        self.schema = schema(workspace_id) if callable(schema) else (schema or [])
-
-    def _get_field_meta(self, key):
-        for field in self.schema:
-            if field.get('id') == key:
-                return field
-        return None
-    def _resolve_filepath(self, scope):
-        if scope == 'daemon':
-            return get_daemon_host_config_path()
-
-        control_dir = get_tenant_control_dir(self.workspace_id)
-        if scope == 'repo':
-            return Path(control_dir).joinpath(self.repo_filename).as_posix()
-        else:
-            return Path(control_dir).joinpath(self.workspace_filename).as_posix()
-    def get(self, key, default=None, repo=None, mask_secrets=False):
-        field = self._get_field_meta(key)
-        if not field:
-            return default
-
-        scope = field.get('scope', 'workspace')
-        is_secure = field.get('secure', False)
-
-        if is_secure:
-            control_dir = get_tenant_control_dir(self.workspace_id)
-            filepath = Path(control_dir).joinpath(self.secrets_filename).as_posix()
-            data = load_json_config(filepath, {})
-
-            ext_secrets = data.get(self.ext_name, {})
-            if scope == 'repo' and repo:
-                ext_secrets = ext_secrets.get(repo, {})
-            if key in ext_secrets:
-                val = ext_secrets[key]
-                decrypted = val
-                if isinstance(val, str) and val.startswith("v1:"):
-                    decrypted = decrypt_secret(val)
-                elif val:
-                    enc_val = encrypt_secret(str(val))
-                    if scope == 'repo' and repo:
-                        data.setdefault(self.ext_name, {}).setdefault(repo, {})[key] = enc_val
-                    else:
-                        data.setdefault(self.ext_name, {})[key] = enc_val
-                    save_json_config(filepath, data, self.workspace_id)
-                    decrypted = val
-                if mask_secrets:
-                    return MASKED_SECRET_SENTINEL if decrypted else ""
-                return decrypted
-        else:
-            found, stored = self._lookup_stored_plain(scope, key, repo)
-            if found:
-                return stored
-
-        return field.get('default', default)
-
-    def _lookup_stored_plain(self, scope, key, repo=None):
-        """Returns (found, value) for a non-secure key from its scope's settings file, without schema defaults."""
-        data = load_json_config(self._resolve_filepath(scope), {})
-        if scope == 'daemon':
-            # Agnostic Fallback: If it is nested under the extension, return it.
-            # Otherwise, if it manages a root configuration parameter, return the root.
-            if key in data.get(self.ext_name, {}):
-                return True, data[self.ext_name][key]
-            if key in data:
-                return True, data[key]
-        elif scope == 'repo':
-            if repo and key in data.get(repo, {}).get(self.ext_name, {}):
-                return True, data[repo][self.ext_name][key]
-        else:
-            if key in data.get(self.ext_name, {}):
-                return True, data[self.ext_name][key]
-        return False, None
-
-    def is_set(self, key, repo=None) -> bool:
-        """
-        True when a value for key has been saved in its scope's storage, False when get() would
-        fall back to the schema default. Lets callers distinguish explicit configuration from defaults.
-        """
-        field = self._get_field_meta(key)
-        if not field:
-            return False
-        scope = field.get('scope', 'workspace')
-        if field.get('secure', False):
-            control_dir = get_tenant_control_dir(self.workspace_id)
-            data = load_json_config(Path(control_dir).joinpath(self.secrets_filename).as_posix(), {})
-            ext_secrets = data.get(self.ext_name, {})
-            if scope == 'repo' and repo:
-                ext_secrets = ext_secrets.get(repo, {})
-            return key in ext_secrets
-        found, _ = self._lookup_stored_plain(scope, key, repo)
-        return found
-    def set(self, key, value, repo=None):
-        field = self._get_field_meta(key)
-        if not field: return
-
-        scope = field.get('scope', 'workspace')
-        is_secure = field.get('secure', False)
-        if is_secure:
-            if value == MASKED_SECRET_SENTINEL:
-                return
-            if value:
-                value = encrypt_secret(value)
-            control_dir = get_tenant_control_dir(self.workspace_id)
-            filepath = Path(control_dir).joinpath(self.secrets_filename).as_posix()
-            data = load_json_config(filepath, {})
-            if self.ext_name not in data:
-                data[self.ext_name] = {}
-
-            if scope == 'repo' and repo:
-                if repo not in data[self.ext_name]:
-                    data[self.ext_name][repo] = {}
-                data[self.ext_name][repo][key] = value
-            else:
-                data[self.ext_name][key] = value
-
-            save_json_config(filepath, data, self.workspace_id)
-        else:
-            filepath = self._resolve_filepath(scope)
-            data = load_json_config(filepath, {})
-
-            if scope == 'daemon':
-                # Agnostic Write: If the setting already exists at the root level, assume it's a global daemon 
-                # parameter and update it there. Otherwise, safely namespace it under the extension's dictionary.
-                if key in data and not isinstance(data[key], dict):
-                    data[key] = value
-                else:
-                    if self.ext_name not in data: data[self.ext_name] = {}
-                    data[self.ext_name][key] = value
-            elif scope == 'repo':
-                if repo:
-                    if repo not in data: data[repo] = {}
-                    if self.ext_name not in data[repo]: data[repo][self.ext_name] = {}
-                    data[repo][self.ext_name][key] = value
-            else:
-                if self.ext_name not in data: data[self.ext_name] = {}
-                data[self.ext_name][key] = value
-            save_json_config(filepath, data, self.workspace_id)
-        hooks.emit('config_mutated', workspace_id=self.workspace_id)
-        self._sync_vfs_barrier()
-    def get_all(self, repo=None, mask_secrets=False):
-        result = {}
-        for field in self.schema:
-            fid = field.get('id')
-            if not fid: continue
-            result[fid] = self.get(fid, repo=repo, mask_secrets=mask_secrets)
-        return result
-    def update(self, payload_dict, repo=None):
-        control_dir = get_tenant_control_dir(self.workspace_id)
-        scope_paths = {
-            'daemon': self._resolve_filepath('daemon'),
-            'workspace': self._resolve_filepath('workspace'),
-            'repo': self._resolve_filepath('repo'),
-            'secure': Path(control_dir).joinpath(self.secrets_filename).as_posix(),
-        }
-        buffers: Dict[str, dict] = {}
-        dirty = set()
-
-        def _get_buffer(target_scope: str) -> dict:
-            if target_scope not in buffers:
-                buffers[target_scope] = load_json_config(scope_paths[target_scope], {})
-            return buffers[target_scope]
-
-        for field in self.schema:
-            k = field.get('id')
-            if not k or k not in payload_dict:
-                continue
-
-            val = payload_dict[k]
-            scope = field.get('scope', 'workspace')
-            is_secure = field.get('secure', False)
-
-            if is_secure:
-                if val == MASKED_SECRET_SENTINEL:
-                    continue
-                if val:
-                    val = encrypt_secret(val)
-                sec_buf = _get_buffer('secure')
-                if self.ext_name not in sec_buf:
-                    sec_buf[self.ext_name] = {}
-                if scope == 'repo' and repo:
-                    if repo not in sec_buf[self.ext_name]:
-                        sec_buf[self.ext_name][repo] = {}
-                    sec_buf[self.ext_name][repo][k] = val
-                else:
-                    sec_buf[self.ext_name][k] = val
-                dirty.add('secure')
-            else:
-                target = _get_buffer(scope)
-                if scope == 'daemon':
-                    if k in target and not isinstance(target[k], dict):
-                        target[k] = val
-                    else:
-                        if self.ext_name not in target:
-                            target[self.ext_name] = {}
-                        target[self.ext_name][k] = val
-                elif scope == 'repo':
-                    if repo:
-                        if repo not in target:
-                            target[repo] = {}
-                        if self.ext_name not in target[repo]:
-                            target[repo][self.ext_name] = {}
-                        target[repo][self.ext_name][k] = val
-                else:
-                    if self.ext_name not in target:
-                        target[self.ext_name] = {}
-                    target[self.ext_name][k] = val
-                dirty.add(scope)
-
-        # Commit dirty buffers exactly once
-        for dirty_scope in dirty:
-            save_json_config(scope_paths[dirty_scope], buffers[dirty_scope], self.workspace_id)
-        if dirty:
-            self._sync_vfs_barrier()
-            hooks.emit('config_mutated', workspace_id=self.workspace_id)
-    def _sync_vfs_barrier(self, timeout=5.0):
-        """Internal barrier to guarantee read-after-write consistency for settings."""
-        _vfs_sync_barrier(self.workspace_id, timeout=timeout)
-
-class StoreManager:
-    def __init__(self, workspace_id, ext_name="system"):
-        self.workspace_id = workspace_id
-        self.ext_name = ext_name
-    def _resolve_store_path(self, filename):
-        control_dir = get_tenant_control_dir(self.workspace_id)
-        data_dir = Path(control_dir).joinpath("data", self.ext_name)
-        target_path = data_dir.joinpath(filename)
-        if not target_path.exists():
-            legacy_candidates = [
-                Path(control_dir).joinpath("data", filename),
-                Path(control_dir).joinpath(filename),
-                Path(control_dir).joinpath("ext", self.ext_name, "data", filename),
-                Path(control_dir).joinpath("ext", self.ext_name, filename),
-            ]
-            for cand in legacy_candidates:
-                if cand.exists() and cand.is_file():
-                    try:
-                        os.makedirs(data_dir.as_posix(), exist_ok=True)
-                        shutil.move(cand.as_posix(), target_path.as_posix())
-                        break
-                    except Exception:
-                        return cand.as_posix()
-        os.makedirs(data_dir.as_posix(), exist_ok=True)
-        return target_path.as_posix()
-
-    def get(self, filename, key, default=None):
-        filepath = self._resolve_store_path(filename)
-        data = load_json_config(filepath, {})
-        return data.get(key, default)
-
-    def set(self, filename, key, value):
-        filepath = self._resolve_store_path(filename)
-        data = load_json_config(filepath, {})
-        data[key] = value
-        save_json_config(filepath, data, self.workspace_id)
 class DatabaseWrapper:
     """Lightweight ORM/CRUD wrapper for centralized SQLite access."""
     def __init__(self, conn):
