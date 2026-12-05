@@ -31,6 +31,7 @@ To guarantee zero circular imports, deterministic initialization, and headless e
 5. **Subsystem `reset()` Contract:** Every stateful Ring module (`context`, `db`, `vfs`, `state`, `process`, `workers`, `peer`) exposes a deterministic `reset()` function orchestrated by `akasa.reset_state()` for isolated unit test harnesses.
 6. **`CREDENTIALS_STDLIB_ONLY`:** `akasa/auth/credentials.py` is strictly restricted to standard library imports so external diagnostic, lifeboat, and recovery tools can load and verify session tokens by file path without importing `akasa` or third-party packages.
 7. **`KIEMMA_IMPORT_ISOLATION`:** Production modules under `akasa/` must never import the `kiemma` test kit (any import form).
+8. **`PYTEST_DISCOVERY_MANDATE`:** Static AST check (`check_pytest_discovery_mandate`) over `tests/unit/` flagging patterns that pytest would silently skip (test functions or classes in non-`test_*.py` files, duplicate test names, empty `@pytest.mark.parametrize` lists, non-`Test*`/non-`TestCase` classes containing `test_*` methods, `Test*` classes defining `__init__`, and `test_*.py` files with zero collectable tests).
 
 ---
 

@@ -6,9 +6,10 @@ import uuid
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
-from akasa.context import atomic_write_text, is_subpath, reclaim_process_memory
+from akasa.context import atomic_write_text, is_subpath, reclaim_process_memory, resolve_active_tenant
 from akasa.db import get_connection
 from akasa.state import get_tenant_control_dir, get_workspace_physics
+from akasa.uri import AkasaURI
 from akasa.vfs import execute_vfs_delete, resolve_physical_path
 
 
@@ -112,19 +113,25 @@ def _utf8_lead_len(byte_val: int) -> int:
 
 
 def read_file_range(filepath: str, workspace_id: str = "default", offset: int = 0, max_bytes: int = 65536) -> Tuple[str, int, int]:
-    """Reads a UTF-8 file by byte offset. Accepts only vfs:// URIs or paths inside an active job-owned folder."""
+    """Reads a UTF-8 file by byte offset. Accepts only vfs:// or mounted ctx:// URIs (no escape) or paths inside an active job-owned folder."""
     if not filepath:
         raise ValueError("filepath is required")
     raw_p = str(filepath)
-    if raw_p.startswith("vfs://"):
-        resolved = resolve_physical_path(raw_p, workspace_id)
+    if raw_p.startswith(("vfs://", "ctx://")):
+        uri_obj = AkasaURI(raw_p)
+        if ".." in uri_obj.parts:
+            raise PermissionError(f"Path '{filepath}' contains forbidden traversal segments.")
+        resolved = resolve_physical_path(raw_p, workspace_id, is_absolute_artifact=False)
         if not resolved:
             raise PermissionError(f"Path '{filepath}' is outside mounted volumes.")
         target = Path(resolved).resolve()
+        vol_root = resolve_physical_path(f"{uri_obj.scheme}://{uri_obj.volume}", workspace_id, is_absolute_artifact=False)
+        if not vol_root or not is_subpath(target, Path(vol_root).resolve()):
+            raise PermissionError(f"Path '{filepath}' escapes its mounted volume.")
     else:
         target = Path(raw_p).resolve()
         if not _is_inside_active_job_folder(target, workspace_id):
-            raise PermissionError(f"Path '{filepath}' is not a vfs:// URI or inside an active job-owned folder.")
+            raise PermissionError(f"Path '{filepath}' is not a mounted URI or inside an active job-owned folder.")
     if not target.is_file():
         return "", max(0, int(offset)), 0
     total_size = target.stat().st_size
@@ -218,9 +225,10 @@ def create_scratch_dir(
     return root.as_posix()
 
 
-def write_scratch_files(scratch_root: str, file_buffers: Dict[str, Optional[str]]) -> None:
-    """Writes (str) or deletes (None) relative file buffers confined strictly under scratch_root."""
-    root = Path(scratch_root).resolve()
+def write_scratch_files(scratch_root: str, file_buffers: Dict[str, Optional[str]], workspace_id: Optional[str] = None) -> None:
+    """Writes (str) or deletes (None) relative file buffers confined strictly under scratch_root inside tenant cache."""
+    wid = workspace_id or resolve_active_tenant()
+    root = _require_in_tenant_cache(scratch_root, wid)
     for rel_path, content in (file_buffers or {}).items():
         target = (root / rel_path).resolve()
         if not is_subpath(target, root):

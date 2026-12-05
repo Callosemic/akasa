@@ -27,7 +27,7 @@ from akasa.workers import (
     validate_dag_chain_kwargs,
     wait_for_jobs,
 )
-from akasa.vfs import mount_volume
+from akasa.vfs import DefaultVFSDriver, mount_volume, register_driver
 from akasa.workers.scratch import (
     create_scratch_dir,
     open_job_output,
@@ -506,7 +506,7 @@ class TestAkasaWorkerContracts(unittest.TestCase):
         self.assertFalse((scratch / "app_repo" / ".ctrl").exists())
         self.assertTrue((scratch / "app_repo" / ".ctrl-data" / "keep.md").is_file())
         self.assertTrue((scratch / "peer_pkg" / "marker.py").is_file())
-        write_scratch_files(scratch.as_posix(), {"app_repo/new.py": "VAL = 1\n"})
+        write_scratch_files(scratch.as_posix(), {"app_repo/new.py": "VAL = 1\n"}, workspace_id=self.workspace_id)
         self.assertEqual((scratch / "app_repo" / "new.py").read_text(encoding="utf-8"), "VAL = 1\n")
 
     def test_read_file_range_reads_by_byte_offset(self):
@@ -571,6 +571,14 @@ class TestAkasaWorkerContracts(unittest.TestCase):
             remove_scratch_dir(outside_dir.as_posix(), workspace_id=self.workspace_id)
         self.assertTrue(precious.is_file())
 
+    def test_write_scratch_files_refuses_outside_cache(self):
+        """Carry-over Item 13: write_scratch_files refuses scratch_root outside tenant cache."""
+        outside_dir = self.root_path / "outside_write_target"
+        outside_dir.mkdir()
+        with self.assertRaises(PermissionError):
+            write_scratch_files(outside_dir.as_posix(), {"evil.txt": "bad"}, workspace_id=self.workspace_id)
+        self.assertFalse((outside_dir / "evil.txt").exists())
+
     def test_expired_job_folder_refused_by_open_and_read_range(self):
         """An expired job folder in ephemeral_artifacts is refused by both open_job_output and read_file_range."""
         expired_dir = self.control_dir / "cache" / "expired_job_folder"
@@ -589,8 +597,32 @@ class TestAkasaWorkerContracts(unittest.TestCase):
         with self.assertRaises(PermissionError):
             read_file_range(log_file.as_posix(), workspace_id=self.workspace_id, offset=0, max_bytes=32)
 
+    def test_read_file_range_ctx_uri_confined_and_refuses_escape_or_unmounted(self):
+        """Issue #4: read_file_range accepts mounted ctx:// URIs, refuses ../ escape, and refuses unmounted ctx:// volumes."""
+        register_driver("ctx", DefaultVFSDriver())
+        data_dir = self.control_dir / "data" / "test_runs"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "run.log").write_text("pinned log", encoding="utf-8")
+        mount_volume(self.workspace_id, "ctx", "test_runs", data_dir.as_posix())
+        txt, nxt, tot = read_file_range("ctx://test_runs/run.log", workspace_id=self.workspace_id, offset=0, max_bytes=64)
+        self.assertEqual((txt, nxt, tot), ("pinned log", 10, 10))
+        with self.assertRaises(PermissionError):
+            read_file_range("ctx://test_runs/../../auth/session_token", workspace_id=self.workspace_id)
+        with self.assertRaises(PermissionError):
+            read_file_range("ctx://unmounted_vol/secret.txt", workspace_id=self.workspace_id)
+
+    def test_write_scratch_files_uses_active_tenant_when_omitted(self):
+        """Issue #26: write_scratch_files defaults workspace_id to active tenant."""
+        from akasa.context import execution_frame as _ef
+        scratch = self.control_dir / "cache" / "tenant_default_scratch"
+        create_scratch_dir(scratch.as_posix(), {}, workspace_id=self.workspace_id)
+        with _ef(workspace_id=self.workspace_id):
+            write_scratch_files(scratch.as_posix(), {"ok.txt": "yes"})
+        self.assertEqual((scratch / "ok.txt").read_text(encoding="utf-8"), "yes")
+
     def test_read_file_range_accepts_mounted_vfs_uri(self):
         """read_file_range accepts a vfs:// URI on a mounted volume."""
+        register_driver("vfs", DefaultVFSDriver())
         repo_dir = self.root_path / "mounted_repo"
         repo_dir.mkdir(parents=True, exist_ok=True)
         (repo_dir / "note.txt").write_text("hello mounted vfs", encoding="utf-8")

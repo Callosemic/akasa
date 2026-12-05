@@ -143,6 +143,28 @@ class TestProcessTreeTimeout(unittest.TestCase):
         with self.assertRaises(ValueError):
             execute_binary(["echo", "hi"], cwd=self.tmp.name, popen=True, output_path="/tmp/x.log")
 
+    def test_popen_with_on_spawn_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            execute_binary(["echo", "hi"], cwd=self.tmp.name, popen=True, on_spawn=lambda pid: None)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX pid check")
+    def test_on_spawn_exception_kills_process_tree(self):
+        spawned_pid = []
+
+        def _boom(pid):
+            spawned_pid.append(pid)
+            raise RuntimeError("boom in on_spawn")
+
+        t0 = time.time()
+        with self.assertRaises(RuntimeError):
+            execute_binary(["bash", "-c", "sleep 30"], cwd=self.tmp.name, timeout=30, on_spawn=_boom)
+        self.assertLess(time.time() - t0, 3.0, "Failing on_spawn must kill child quickly without waiting for sleep")
+        self.assertEqual(len(spawned_pid), 1)
+        deadline = time.time() + 2.0
+        while time.time() < deadline and _alive(spawned_pid[0]):
+            time.sleep(0.05)
+        self.assertFalse(_alive(spawned_pid[0]), "Child process must be killed when on_spawn raises")
+
     @staticmethod
     def _find_workers_imports(source: str):
         import ast as _ast

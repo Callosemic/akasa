@@ -63,7 +63,7 @@ def _current_job_id():
     return frame.job_id if frame is not None else None
 
 
-def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, text=True, popen=False, output_path=None, **kwargs):
+def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, text=True, popen=False, output_path=None, on_spawn=None, **kwargs):
     """
     Universal binary execution wrapper resolving system PATH, venv directories,
     and module CLI fallbacks across systemd, desktop, and isolated environments.
@@ -73,7 +73,7 @@ def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, te
         full_cmd = cmd if isinstance(cmd, str) else shlex.join(str(part) for part in cmd)
         if not full_cmd.strip():
             raise ValueError("Command cannot be empty.")
-        return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, **kwargs)
+        return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, on_spawn=on_spawn, **kwargs)
 
     cmd_args = [cmd] if isinstance(cmd, str) else list(cmd)
     if not cmd_args:
@@ -93,10 +93,10 @@ def execute_binary(cmd, cwd=None, env=None, check=False, capture_output=True, te
     else:
         module_name = bin_name.replace('-', '_')
         full_cmd = [sys.executable, '-m', module_name] + cmd_args[1:]
-    return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, **kwargs)
+    return _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=output_path, on_spawn=on_spawn, **kwargs)
 
 
-def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=None, **kwargs):
+def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=None, on_spawn=None, **kwargs):
     """Starts a resolved command with the boot token removed from its environment."""
     jid = _current_job_id()
     if jid and is_job_cancelled(jid):
@@ -106,6 +106,8 @@ def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=N
     if popen:
         if output_path is not None:
             raise ValueError("output_path is not supported with popen=True.")
+        if on_spawn is not None:
+            raise ValueError("on_spawn is not supported with popen=True.")
         if capture_output:
             kwargs.setdefault("stdout", subprocess.PIPE)
             kwargs.setdefault("stderr", subprocess.PIPE)
@@ -117,7 +119,7 @@ def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=N
             **kwargs
         )
 
-    if kwargs.get("timeout") is None and output_path is None and not jid:
+    if kwargs.get("timeout") is None and output_path is None and not jid and on_spawn is None:
         return subprocess.run(
             full_cmd,
             cwd=cwd,
@@ -127,7 +129,7 @@ def _spawn(full_cmd, cwd, env, check, capture_output, text, popen, output_path=N
             text=text,
             **kwargs
         )
-    return _run_with_tree_timeout(full_cmd, cwd, child_env, check, capture_output, text, output_path=output_path, **kwargs)
+    return _run_with_tree_timeout(full_cmd, cwd, child_env, check, capture_output, text, output_path=output_path, on_spawn=on_spawn, **kwargs)
 
 
 def _kill_process_tree(proc) -> None:
@@ -147,7 +149,7 @@ def _kill_process_tree(proc) -> None:
         pass
 
 
-def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, timeout=None, input=None, output_path=None, **kwargs):
+def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, timeout=None, input=None, output_path=None, on_spawn=None, **kwargs):
     """
     subprocess.run() semantics, except that a timeout or job cancellation kills the whole process tree.
     When output_path is given, stdout and stderr write directly to that file with no reader thread.
@@ -178,6 +180,17 @@ def _run_with_tree_timeout(full_cmd, cwd, env, check, capture_output, text, time
             proc = subprocess.Popen(full_cmd, cwd=cwd, env=env, text=text, **kwargs)
             if jid:
                 _JOB_ACTIVE_PROCS.setdefault(jid, []).append(proc)
+        if on_spawn is not None:
+            try:
+                on_spawn(proc.pid)
+            except BaseException:
+                _kill_process_tree(proc)
+                if jid:
+                    with _JOB_PROC_LOCK:
+                        active = _JOB_ACTIVE_PROCS.get(jid)
+                        if active and proc in active:
+                            active.remove(proc)
+                raise
         try:
             with proc:
                 try:

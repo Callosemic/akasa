@@ -353,6 +353,67 @@ class KernelFitnessVisitor(ast.NodeVisitor):
                     "Path slicing logic detected. Use AkasaURI primitives instead."
                 )
         self.generic_visit(node)
+def check_pytest_discovery_mandate(repo_root: Path = PROJECT_ROOT, report: bool = False):
+    """PYTEST_DISCOVERY_MANDATE: flags patterns in tests/unit/ that pytest would silently skip."""
+    violations = []
+    unit_dir = Path(repo_root) / "tests" / "unit"
+    if not unit_dir.is_dir():
+        return violations
+
+    def _flag(fp: Path, line: int, msg: str) -> None:
+        rel = fp.relative_to(repo_root).as_posix()
+        violations.append(f"❌ [VIOLATION: PYTEST_DISCOVERY_MANDATE] {rel}:{line} — {msg}")
+        if report:
+            report_violation("PYTEST_DISCOVERY_MANDATE", fp, line, msg)
+
+    def _is_testcase_base(base: ast.expr) -> bool:
+        name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
+        return name in ("TestCase", "IsolatedAsyncioTestCase")
+
+    for py_file in sorted(unit_dir.glob("*.py")):
+        if py_file.name in ("__init__.py", "conftest.py"):
+            continue
+        try:
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+        except (OSError, SyntaxError):
+            continue
+        is_test_file = py_file.name.startswith("test_")
+        collectable = 0
+        seen_top = set()
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)) and stmt.name.startswith("test_"):
+                if not is_test_file:
+                    _flag(py_file, stmt.lineno, f"Test function '{stmt.name}' in non-test file '{py_file.name}' is skipped by pytest.")
+                if stmt.name in seen_top:
+                    _flag(py_file, stmt.lineno, f"Duplicate test function name '{stmt.name}' in '{py_file.name}'.")
+                seen_top.add(stmt.name)
+                collectable += 1
+                for dec in stmt.decorator_list:
+                    if isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "parametrize":
+                        if len(dec.args) >= 2 and isinstance(dec.args[1], (ast.List, ast.Tuple)) and len(dec.args[1].elts) == 0:
+                            _flag(py_file, dec.lineno, f"Empty parametrize list on '{stmt.name}' collects 0 tests.")
+            elif isinstance(stmt, ast.ClassDef):
+                is_tc = any(_is_testcase_base(b) for b in stmt.bases)
+                is_test_cls = stmt.name.startswith("Test")
+                test_methods = [m for m in stmt.body if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name.startswith("test_")]
+                has_init = any(isinstance(m, ast.FunctionDef) and m.name == "__init__" for m in stmt.body)
+                if not is_test_file and (is_test_cls or test_methods):
+                    _flag(py_file, stmt.lineno, f"Test class '{stmt.name}' in non-test file '{py_file.name}' is skipped by pytest.")
+                if test_methods and not is_test_cls and not is_tc:
+                    _flag(py_file, stmt.lineno, f"Class '{stmt.name}' has test_ methods but is neither named Test* nor a TestCase subclass.")
+                if is_test_cls and not is_tc and has_init:
+                    _flag(py_file, stmt.lineno, f"Test class '{stmt.name}' defines __init__ and will be skipped by pytest.")
+                seen_m = set()
+                for m in test_methods:
+                    if m.name in seen_m:
+                        _flag(py_file, m.lineno, f"Duplicate test method '{m.name}' in '{stmt.name}'.")
+                    seen_m.add(m.name)
+                    collectable += 1
+        if is_test_file and collectable == 0:
+            _flag(py_file, 1, f"Test file '{py_file.name}' contains no collectable tests.")
+    return violations
+
+
 def check_python_files():
     """Parses every Python file in the kernel and runs KernelFitnessVisitor over it."""
     print("🔍 Sweeping Akasa Kernel (AST Analysis)...")
@@ -371,26 +432,9 @@ def check_python_files():
             try:
                 t_tree = ast.parse(test_fp.read_text(encoding="utf-8"), filename=str(test_fp))
                 KernelFitnessVisitor(test_fp, test_fp.name, is_test=True).visit(t_tree)
-                has_testcase_class = False
-                for stmt in t_tree.body:
-                    if isinstance(stmt, ast.FunctionDef) and stmt.name.startswith("test_"):
-                        report_violation(
-                            "UNITTEST_DISCOVERY_MANDATE",
-                            test_fp,
-                            stmt.lineno,
-                            f"Top-level function '{stmt.name}()' is ignored by unittest.TestLoader().discover(). Place all test methods inside a unittest.TestCase subclass."
-                        )
-                    elif isinstance(stmt, ast.ClassDef):
-                        has_testcase_class = True
-                if not has_testcase_class:
-                    report_violation(
-                        "UNITTEST_DISCOVERY_MANDATE",
-                        test_fp,
-                        1,
-                        f"Test module '{test_fp.name}' contains no unittest.TestCase classes."
-                    )
             except SyntaxError as e:
                 report_violation("UNITTEST_SYNTAX_ERROR", test_fp, e.lineno or 1, f"Syntax error in unit test file: {e}")
+    check_pytest_discovery_mandate(PROJECT_ROOT, report=True)
     code_index_path = PROJECT_ROOT / "CODE_INDEX.md"
     if code_index_path.exists():
         for idx, line in enumerate(code_index_path.read_text(encoding="utf-8").splitlines(), start=1):

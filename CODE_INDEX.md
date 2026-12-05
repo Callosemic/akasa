@@ -241,7 +241,7 @@ akasa/
 │           ├── def read_file_range(filepath, workspace_id, offset, max_bytes) # [stale?] 1b stub: reads a UTF-8 file by byte offset, respecting boundary confinement and multi-byte chars.
 │           ├── def write_scratch_file(ext_name, filename, content, ttl_seconds, ...) # Atomically writes a single ephemeral scratch file under cache/<ext>/scratch/ and registers it for TTL cleanup.
 │           ├── def create_scratch_dir(scratch_root, sources) # [stale?] 1b stub: creates a job-owned scratch directory with exact-name exclusions and sibling links.
-│           ├── def write_scratch_files(scratch_root, file_buffers) # [stale?] 1b stub: writes or deletes relative file buffers confined strictly under scratch_root.
+│           ├── def write_scratch_files(scratch_root, file_buffers, workspace_id) # Writes (str) or deletes (None) relative file buffers confined strictly under scratch_root inside tenant cache.
 │           └── def remove_scratch_dir(scratch_root, workspace_id) # [stale?] 1b stub: removes a job-owned scratch directory.
 ├── docs/                           # Architectural documentation and standards
 │   ├── 00_index.md                 # Master documentation index
@@ -278,7 +278,8 @@ akasa/
     │   │   └── def report_violation(rule_name, filepath, line_num, message) # Prints one rule violation with its repo-relative location and counts it.
     │   └── rules_python.py         # AST visitor rules enforcing Tier 1 substrate purity and guardrails
     │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # [stale?] AST visitor that checks one kernel module against the Tier 1 substrate rules.
-    │       └── def check_python_files() # Parses every Python file in the kernel and runs KernelFitnessVisitor over it.
+    │       ├── def check_pytest_discovery_mandate(repo_root, report) # [stale?] 1b stub: PYTEST_DISCOVERY_MANDATE flags tests in tests/unit/ that pytest would silently skip.
+    │       └── def check_python_files() # [stale?] Parses every Python file in the kernel and runs KernelFitnessVisitor over it.
     ├── fitness_functions.py        # CLI executable entry point for fitness validation
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
     └── unit/                       # Behavioral unit tests for the Akasa kernel
@@ -307,6 +308,9 @@ akasa/
         ├── test_protected_write_handler.py # Tests for the protected write handler, confirmed protected writes, and execution-frame origins (defaults, inheritance, jobs)
         │   ├── class TestProtectedWriteHandler(unittest.TestCase) # Without a handler protected mutations are refused; with one, saves, deletes, moves, bulk items and transactions get its answer and nothing is written.
         │   └── class TestExecutionFrameOrigin(unittest.TestCase) # Transport defaults, explicit origins, inheritance, and jobs running with the submitter's origin.
+        ├── test_pytest_discovery_rule.py # Carry-over Item 7: 1b failing tests for akasa's PYTEST_DISCOVERY_MANDATE (all 6 forms + 3 negatives).
+        │   ├── def test_akasa_pytest_discovery_mandate_catches_form(rel_path, source) # [comment required]
+        │   └── def test_akasa_pytest_discovery_mandate_allows_valid_forms(rel_path, source) # Guard: TestCase subclasses with any name, conftest.py, and helper modules are allowed.
         ├── test_settings_is_set.py # Tests that SettingsManager.is_set distinguishes saved values from schema defaults in every scope
         │   └── class TestSettingsIsSet(unittest.TestCase) # Verifies SettingsManager.is_set distinguishes saved values from schema defaults across every scope.
         ├── test_test_mode_and_schema_migrations.py # Unit tests for akasa.context.is_test_mode() and akasa.db._schema_migrations recording.
@@ -320,5 +324,6 @@ akasa/
         ├── test_workers_reset_quiesce.py # Tests that reset_state stops the metronome and job pools so no background thread outlives its sandbox
         │   └── class TestWorkersResetQuiesce(unittest.TestCase) # reset_state() stops the metronome and job pools so no background thread outlives its sandbox.
         └── test_wrapper_cwd.py     # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
-            └── class TestAkasaWrapperCwd(unittest.TestCase) # akasa/tests/run_unit_tests.py collects the same test IDs from tests/ and an unrelated folder.
+            ├── def test_wrapper_from_tests_dir_matches_root() # [comment required]
+            └── def test_wrapper_from_unrelated_temp_dir_matches_root() # [comment required]
 ```
