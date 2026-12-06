@@ -113,7 +113,11 @@ def _utf8_lead_len(byte_val: int) -> int:
 
 
 def read_file_range(filepath: str, workspace_id: str = "default", offset: int = 0, max_bytes: int = 65536) -> Tuple[str, int, int]:
-    """Reads a UTF-8 file by byte offset. Accepts only vfs:// or mounted ctx:// URIs (no escape) or paths inside an active job-owned folder."""
+    """Reads a UTF-8 file by byte offset. Accepts only vfs:// or mounted ctx:// URIs (no escape) or paths inside an active job-owned folder.
+
+    Raises PermissionError for a refused path and FileNotFoundError when an accepted path holds no file;
+    an empty file returns ("", offset, 0).
+    """
     if not filepath:
         raise ValueError("filepath is required")
     raw_p = str(filepath)
@@ -133,7 +137,7 @@ def read_file_range(filepath: str, workspace_id: str = "default", offset: int = 
         if not _is_inside_active_job_folder(target, workspace_id):
             raise PermissionError(f"Path '{filepath}' is not a mounted URI or inside an active job-owned folder.")
     if not target.is_file():
-        return "", max(0, int(offset)), 0
+        raise FileNotFoundError(f"No file at '{filepath}'.")
     total_size = target.stat().st_size
     start = max(0, min(int(offset), total_size))
     limit = max(1, int(max_bytes))

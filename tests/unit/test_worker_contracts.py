@@ -611,6 +611,27 @@ class TestAkasaWorkerContracts(unittest.TestCase):
         with self.assertRaises(PermissionError):
             read_file_range("ctx://unmounted_vol/secret.txt", workspace_id=self.workspace_id)
 
+    def test_read_file_range_missing_file_raises_and_empty_file_reads_empty(self):
+        """read_file_range raises FileNotFoundError for a missing file and returns ("", 0, 0) for an empty one."""
+        job_dir = self.control_dir / "cache" / "job_range_missing"
+        create_scratch_dir(job_dir.as_posix(), {}, owner="log_test", workspace_id=self.workspace_id)
+        empty_file = job_dir / "empty.log"
+        empty_file.write_text("", encoding="utf-8")
+        self.assertEqual(read_file_range(empty_file.as_posix(), workspace_id=self.workspace_id), ("", 0, 0))
+        with self.assertRaises(FileNotFoundError):
+            read_file_range((job_dir / "absent.log").as_posix(), workspace_id=self.workspace_id)
+
+        register_driver("ctx", DefaultVFSDriver())
+        data_dir = self.control_dir / "data" / "test_runs_missing"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "empty.log").write_text("", encoding="utf-8")
+        mount_volume(self.workspace_id, "ctx", "test_runs_missing", data_dir.as_posix())
+        self.assertEqual(read_file_range("ctx://test_runs_missing/empty.log", workspace_id=self.workspace_id), ("", 0, 0))
+        with self.assertRaises(FileNotFoundError):
+            read_file_range("ctx://test_runs_missing/absent.log", workspace_id=self.workspace_id)
+        with self.assertRaises(PermissionError):
+            read_file_range("ctx://unmounted_vol/absent.log", workspace_id=self.workspace_id)
+
     def test_write_scratch_files_uses_active_tenant_when_omitted(self):
         """Issue #26: write_scratch_files defaults workspace_id to active tenant."""
         from akasa.context import execution_frame as _ef
