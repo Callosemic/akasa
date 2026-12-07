@@ -2,6 +2,23 @@
 
 <!-- version list -->
 
+## v0.13.0 (2026-12-06)
+
+### Bug Fixes
+
+- **workers**: Raise FileNotFoundError from read_file_range on missing files
+  ([`99b77c3`](https://github.com/Callosemic/akasa/commit/99b77c349946ad4e0d675ae7f62e70c150166f4d))
+
+### Features
+
+- Job output to file, immediate-job cancel, job scratch folders, akasa.settings (0.13.0)
+  ([`652ab92`](https://github.com/Callosemic/akasa/commit/652ab92c5e2c7982d03415b8425abbab5560f2a6))
+
+- **kernel**: Add on_spawn to execute_binary, confine scratch writes and ctx:// ranged reads, adopt
+  PYTEST_DISCOVERY_MANDATE
+  ([`f45b9fe`](https://github.com/Callosemic/akasa/commit/f45b9feffde93bf86000a461de20114c2b543193))
+
+
 ## v0.12.1 (2026-12-03)
 
 ### Bug Fixes
