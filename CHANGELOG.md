@@ -2,6 +2,24 @@
 
 <!-- version list -->
 
+## v0.14.0 (2026-12-08)
+
+### Features
+
+- Origins and authority (what machines may do)
+  ([`3345494`](https://github.com/Callosemic/akasa/commit/3345494cf17ae05c5857e99f3096a7c148cb2d7e))
+
+### Breaking Changes
+
+- A frame no longer takes an origin from its transport; machine origins and origin-less calls can no
+  longer write settings, configuration files or secrets, or call human-only routes (settings and
+  schema routes included); rotate_master_key(new_key=None) is human-only and returns a dict;
+  deferred jobs run as 'scheduled'; start_thread takes args/kwargs like threading.Thread; job
+  arguments must be a JSON object; an HTTP request with no frame has no origin (it used to be 'ui');
+  a host registers its own template words with register_template_vocabulary (akasa no longer
+  reserves any).
+
+
 ## v0.13.0 (2026-12-06)
 
 ### Bug Fixes
