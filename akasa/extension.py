@@ -13,8 +13,13 @@ if TYPE_CHECKING:
     from akasa.types import WorkspaceID, FilePath, VFSStorageEngine, WorkspacePathsDict
 from akasa.uri import AkasaURI
 from akasa.context import (
+    AuthorityRefusal,
+    MissingOriginError,
     execution_frame,
+    get_current_origin,
+    origin_class,
     get_current_frame,
+    require_human_origin,
     sniff_tenant_id,
     get_control_dir_name,
     parse_uri,
@@ -58,9 +63,7 @@ from akasa.settings import (
     _materialize_schema_node,
     get_registered_settings_schemas,
 )
-import akasa.auth as _akasa_auth
 import akasa.utils as _akasa_utils
-from akasa.auth import get_master_key
 
 
 def extension_auth(ext_name: str):
@@ -291,6 +294,43 @@ def get_registered_capabilities() -> Dict[str, Dict[str, Any]]:
     return dict(_CAPABILITY_REGISTRY)
 
 
+ROUTE_AUDIENCES = frozenset({"machine", "human"})
+
+
+def _schema_fields(spec: Dict[str, Any], method: str) -> set:
+    """The field names of the request schema one method of a capability declares."""
+    by_method = spec.get("request_schema_by_method")
+    schema = by_method.get(method) if by_method is not None else spec.get("request_schema")
+    schema = schema.get(method) if isinstance(schema, dict) else schema
+    return set(getattr(schema, "__annotations__", {}) or {})
+
+
+def is_machine_callable(cap_id: str, method: Optional[str] = None) -> bool:
+    """The one answer to 'may a machine call this?' (Layer 1). With no method: whether any method is machine-callable.
+    MCP's tool list, its call path and the routine ban are views of this predicate, never separate lists."""
+    spec = _CAPABILITY_REGISTRY.get(str(cap_id or "").strip())
+    if not spec:
+        return False
+    audiences = spec.get("audience_by_method") or {}
+    if method is None:
+        return any(a == "machine" for a in audiences.values())
+    return audiences.get(_audience_method(method)) == "machine"
+
+
+def _audience_method(method: Any) -> str:
+    """The method a route's audience is declared for: uppercase, and HEAD is GET without a body."""
+    m = str(method or "").upper()
+    return "GET" if m == "HEAD" else m
+
+
+def _require_audience(spec: Dict[str, Any], method: str) -> None:
+    """Refuses every method not declared for machines unless a person started the call (raises PermissionError).
+    Fails closed: an unknown method or a missing spec counts as human-only."""
+    m = _audience_method(method)
+    if ((spec or {}).get("audience_by_method") or {}).get(m) != "machine":
+        require_human_origin(f"{(spec or {}).get('id') or 'an unregistered capability'} {m}")
+
+
 def _extract_http_request_payload(extra_kwargs: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """Merges query parameters, form fields, JSON body, and URL path variables into a single dict."""
     merged: Dict[str, Any] = {}
@@ -395,7 +435,7 @@ class ExtensionContext:
         self.settings = SettingsManager(ext_name, workspace_id, schema=settings_schema)
     @property
     def method(self) -> str:
-        """Returns the active HTTP method ('GET', 'POST', etc.) or 'CALL' when invoked via ctx.call()."""
+        """Returns the active method ('GET', 'POST', etc.): the request's over HTTP, the one ctx.call() checked in-process."""
         frame = get_current_frame()
         if frame is not None and frame.method:
             return frame.method
@@ -441,17 +481,27 @@ class ExtensionContext:
         )
         method_override = str(call_payload.pop("_method", "") or "").upper()
         handlers_by_method = spec.get("handlers_by_method") or {}
-        if method_override and method_override in handlers_by_method:
-            handler = handlers_by_method[method_override]
-        elif len(handlers_by_method) > 1:
-            if call_payload and "POST" in handlers_by_method:
-                handler = handlers_by_method["POST"]
-            elif not call_payload and "GET" in handlers_by_method:
-                handler = handlers_by_method["GET"]
-            else:
-                handler = spec["handler"]
+        if method_override and method_override not in handlers_by_method:
+            raise ValueError(f"Capability '{capability}' has no {method_override} method (it serves {sorted(handlers_by_method)}).")
+        machine_caller = origin_class(get_current_origin()) != "human"  # choosing a method reports nothing
+        if method_override:
+            chosen_method = method_override
+        elif machine_caller and len(handlers_by_method) > 1 and call_payload and "GET" in handlers_by_method \
+                and is_machine_callable(cap_key if cap_key in _CAPABILITY_REGISTRY else spec["id"], "GET") \
+                and not is_machine_callable(spec["id"], "POST"):
+            chosen_method = "GET"  # a machine's arguments go to the method it may call: a read's parameters
+            writes = {k for m in handlers_by_method if not is_machine_callable(spec["id"], m) for k in _schema_fields(spec, m)}
+            if writes & (set(call_payload) - _schema_fields(spec, "GET")):
+                raise AuthorityRefusal(f"'{capability}': {sorted(writes & set(call_payload))} belong to a write only a person may make.")
+        elif len(handlers_by_method) > 1 and call_payload and "POST" in handlers_by_method:
+            chosen_method = "POST"
+        elif len(handlers_by_method) > 1 and not call_payload and "GET" in handlers_by_method:
+            chosen_method = "GET"
         else:
-            handler = spec["handler"]
+            chosen_method = next((m for m, h in handlers_by_method.items() if h is spec["handler"]), None) or (spec.get("methods") or ["GET"])[-1]
+        handler = handlers_by_method.get(chosen_method) or spec["handler"]
+        # Layer 1: one check where every in-process call passes. The handler never runs for a refused caller.
+        _require_audience(spec, chosen_method)
         sig = inspect.signature(handler)
         accepted_kwargs = {}
         accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -460,7 +510,8 @@ class ExtensionContext:
                 continue
             if accepts_var_kw or k in sig.parameters:
                 accepted_kwargs[k] = v
-        with execution_frame(workspace_id=self.workspace_id, transport="IPC", method=method_override or "CALL", payload=call_payload):
+        # The handler sees the method that was checked, so a read never takes its write branch.
+        with execution_frame(workspace_id=self.workspace_id, transport="IPC", method=chosen_method, payload=call_payload):
             raw_res = handler(target_ctx, **accepted_kwargs)
         status_code = 200
         body = raw_res
@@ -689,11 +740,12 @@ class AkasaExtension:
         for db_name, db_schema in self.extra_schemas.items():
             register_schema(db_name, db_schema)
         # Universal REST endpoints for extension settings management
-        @self.route('settings', methods=['GET'], docstring="[sync] Retrieves the current settings for this extension.")
+        # Settings and their schema are for people: machines may neither read nor change them here (Layers 1 and 2).
+        @self.route('settings', methods=['GET'], audience="human", docstring="[sync] Retrieves the current settings for this extension.")
         def get_settings(ctx):
             repo = ctx.payload.get('repo')
             return ctx.settings.get_all(repo=repo, mask_secrets=True)
-        @self.route('settings', methods=['POST'], response_schema=SettingsUpdateResponse, docstring="[sync] Updates the settings for this extension.")
+        @self.route('settings', methods=['POST'], audience="human", response_schema=SettingsUpdateResponse, docstring="[sync] Updates the settings for this extension.")
         def update_settings(ctx):
             try:
                 repo = ctx.payload.get('repo') or ctx.payload.get('_repo')
@@ -716,7 +768,7 @@ class AkasaExtension:
             if job_id:
                 payload["job_id"] = job_id
             return payload
-        @self.route('settings/schema', methods=['GET'], docstring="[sync] Retrieves the declarative settings schema for this extension.")
+        @self.route('settings/schema', methods=['GET'], audience="human", docstring="[sync] Retrieves the declarative settings schema for this extension.")
         def get_settings_schema(ctx):
             schema = self.settings_schema(ctx.workspace_id) if callable(self.settings_schema) else self.settings_schema
             return _materialize_schema_node(schema, ctx.workspace_id)
@@ -839,6 +891,22 @@ class AkasaExtension:
 
         docstring = options.pop('docstring', None)
         mcp_expose = options.pop('mcp_expose', None)
+        # audience: 'machine' or 'human' for every method, or {method: audience}. mcp_expose=False is the older spelling.
+        raw_audience = options.pop('audience', None)
+        default_audience = "human" if mcp_expose is False else "machine"
+        route_methods = [m.upper() for m in options.get('methods', ['GET'])]
+        if isinstance(raw_audience, dict):
+            declared = {str(m).upper(): a for m, a in raw_audience.items()}
+            if len(declared) != len(raw_audience):
+                raise ValueError(f"SDK Exception in '{self.name}': audience names a method twice on '{rule}' ({sorted(raw_audience)}).")
+            if set(declared) - set(route_methods):
+                raise ValueError(f"SDK Exception in '{self.name}': audience names {sorted(set(declared) - set(route_methods))} "
+                                 f"on '{rule}', which serves only {route_methods}.")
+            audience_for = {m: declared.get(m, default_audience) for m in route_methods}
+        else:
+            audience_for = {m: default_audience if raw_audience is None else raw_audience for m in route_methods}
+        if any(a not in ROUTE_AUDIENCES for a in audience_for.values()):
+            raise ValueError(f"SDK Exception in '{self.name}': unknown audience {raw_audience!r} on '{rule}'; use 'machine' or 'human'.")
         for method in options.get('methods', ['GET']):
             m_upper = method.upper()
             req_sch = request_schema.get(m_upper) if isinstance(request_schema, dict) else request_schema
@@ -848,7 +916,8 @@ class AkasaExtension:
                 "request_schema": req_sch,
                 "response_schema": res_sch,
                 "docstring": docstring,
-                "mcp_expose": mcp_expose,
+                "mcp_expose": audience_for[m_upper] == "machine",
+                "audience": audience_for[m_upper],
             }
         path_params = [m[1] for m in re.findall(r'<([^>:]+:)?([^>]+)>', clean_rule)]
         cap_action = re.sub(r'/<[^>]+>', '', clean_rule).strip('/').replace('/', '.')
@@ -865,11 +934,11 @@ class AkasaExtension:
             merged_res_schema = response_schema or (existing_spec.get("response_schema") if existing_spec else None)
             merged_doc = docstring or (existing_spec.get("docstring") if existing_spec else None)
             merged_path_params = list(dict.fromkeys((existing_spec.get("path_params", []) if existing_spec else []) + path_params))
-            merged_mcp_expose = (
-                bool(mcp_expose)
-                if mcp_expose is not None
-                else bool(existing_spec.get("mcp_expose", True) if existing_spec else True)
-            )
+            path_params_by_method = {**(existing_spec.get("path_params_by_method", {}) if existing_spec else {}), **{m: path_params for m in methods_list}}
+            request_schema_by_method = {**(existing_spec.get("request_schema_by_method", {}) if existing_spec else {}),
+                                        **{m: request_schema.get(m) if isinstance(request_schema, dict) else request_schema for m in methods_list}}
+            audience_by_method = dict(existing_spec.get("audience_by_method", {})) if existing_spec else {}
+            audience_by_method.update(audience_for)
 
             _CAPABILITY_REGISTRY[cap_id] = {
                 "id": cap_id,
@@ -877,11 +946,15 @@ class AkasaExtension:
                 "action": cap_action,
                 "rule": full_rule,
                 "methods": merged_methods,
-                "path_params": merged_path_params,
+                "path_params": merged_path_params,  # every method's; path_params_by_method keeps them apart
+                "path_params_by_method": path_params_by_method,
+                "request_schema_by_method": request_schema_by_method,  # each method's own; request_schema is the merged older view
                 "request_schema": merged_req_schema,
                 "response_schema": merged_res_schema,
                 "docstring": merged_doc,
-                "mcp_expose": merged_mcp_expose,
+                # Derived from audience_by_method for older readers: True when any method is machine-callable.
+                "mcp_expose": any(a == "machine" for a in audience_by_method.values()),
+                "audience_by_method": audience_by_method,
                 "core": bool(getattr(self, 'core', False)),
                 "handler": f,
                 "handlers_by_method": handlers_by_method,
@@ -890,9 +963,16 @@ class AkasaExtension:
             def wrapper(workspace_id, *args, **kwargs):
                 req_payload = _extract_http_request_payload(kwargs)
                 http_method = str(request.method or "GET").upper() if has_request_context() else "GET"
+                # The origin comes from the host's entry (init_app's token gate opens 'ui' or 'public'); none is invented here.
                 with execution_frame(workspace_id=workspace_id, transport="HTTP", method=http_method, payload=req_payload):
-                    ctx = self.get_context(workspace_id, payload=req_payload)
-                    result = f(ctx, *args, **kwargs)
+                    try:  # a refusal from the audience check or from inside the handler is 403, not 500
+                        _require_audience(_CAPABILITY_REGISTRY.get(cap_id) or {}, http_method)
+                        ctx = self.get_context(workspace_id, payload=req_payload)
+                        result = f(ctx, *args, **kwargs)
+                    except MissingOriginError:
+                        raise  # a bug to fix, not a refusal to report (raised only under test mode)
+                    except AuthorityRefusal as exc:
+                        return jsonify({"status": "error", "error": f"403 Forbidden: {exc}"}), 403
                     return _marshal_http_return(result)
             # Use getattr to safely bypass the auth gate for core OS engines
             if not getattr(self, 'core', False):
@@ -903,20 +983,3 @@ class AkasaExtension:
 
 
 _akasa_utils.extension_auth = extension_auth
-
-_akasa_auth.security_bp = AkasaExtension(
-    'security',
-    _akasa_auth.__name__,
-    title="Security & Encryption",
-    description="Local encryption key management.",
-    core=True,
-    settings_schema=lambda ws: [{
-        "id": "master_fernet_key",
-        "label": "Master Encryption Key (Fernet)",
-        "type": "text",
-        "scope": "daemon",
-        "secure": False,
-        "default": get_master_key().decode('utf-8'),
-        "description": "This global key encrypts your secrets.json. It is stored securely in your user home directory. If you move this workspace to another machine, you must copy this key to the new machine."
-    }]
-)

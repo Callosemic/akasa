@@ -19,16 +19,19 @@ akasa/
 │   │   ├── def tune_process_resources() # Tier 1 OS Resource Governance: Raises file descriptor limits, bounds glibc arenas, and caps thread stack size.
 │   │   ├── class ForceHTTPSProxyFix # WSGI Middleware to force HTTPS scheme when behind reverse proxies or trusted tunnel suffixes.
 │   │   ├── def configure(control_dir, trusted_namespaces, extension_namespaces, core_modules, ...) # Phase A: Headless-safe process & HookRegistry physics configuration.
-│   │   ├── def init_app(app, token_header, public_routes, public_prefixes, ...) # Phase B: Wires Flask transport, authentication gate, public-origin read-only frame lifecycle, DB connection teardown, and optional SSE stream.
-│   │   ├── def boot(skip_if_reloader_parent) # Ignites the Akasa kernel lifecycle (DB migrations, VFS write pipeline, and Worker Metronome).
+│   │   ├── def init_app(app, token_header, public_routes, public_prefixes, ...) # [stale?] Phase B: Wires Flask transport, authentication gate, public-origin read-only frame lifecycle, DB connection teardown, and optional SSE stream.
+│   │   ├── def boot(skip_if_reloader_parent) # [stale?] Ignites the Akasa kernel lifecycle (DB migrations, VFS write pipeline, and Worker Metronome).
 │   │   └── def reset_state(cwd, control_dir) # [stale?] First-class test harness reset: delegates to each Ring subsystem's reset() contract.
 │   ├── auth/                       # Ring 4: Authentication blueprint, token exchange, and Fernet encryption
 │   │   ├── __init__.py             # Authentication and Fernet key rotation endpoints
-│   │   │   ├── def get_master_key() # Loads or generates the global Fernet master key.
+│   │   │   ├── def describe_master_key() # Where the master key lives and its fingerprint, computed without creating or revealing anything.
+│   │   │   ├── def reveal_master_key() # [stale?] Returns the master key for a person to copy (human origins only; never for a machine or for 'system').
+│   │   │   ├── def get_master_key() # [stale?] Loads or generates the global Fernet master key.
 │   │   │   ├── def ensure_master_key_on_disk() # Synchronously guarantees the Fernet master key exists on disk.
 │   │   │   ├── def encrypt_secret(val) # Encrypts a plaintext string using the active Fernet master key.
-│   │   │   ├── def decrypt_secret(val) # Decrypts a v1: Fernet token string with fallback key support.
-│   │   │   ├── def rotate_master_key(new_key_str) # Validates a new Fernet key, re-encrypts all workspace secrets.json files, and updates master_key.txt.
+│   │   │   ├── def decrypt_secret(val) # [stale?] Decrypts a v1: Fernet token string with fallback key support.
+│   │   │   ├── class MasterKeyRotationError(RuntimeError) # Rotation refused before writing anything: some stored secret could not be decrypted with any known key.
+│   │   │   ├── def rotate_master_key(new_key) # [stale?] Replaces the master key and re-encrypts every workspace's secrets.json (human origins only).
 │   │   │   ├── def get_security_blueprint() # Lazily instantiates and returns the core security AkasaExtension blueprint.
 │   │   │   ├── def get_boot_token() # The token the gate accepts: AKASA_BOOT_TOKEN if set, else the durable session token (created lazily).
 │   │   │   └── def bootstrap()     # Unauthenticated token exchange gate supporting absolute dynamic fallback routing.
@@ -56,8 +59,16 @@ akasa/
 │   │       └── def is_loopback_origin(url_str) # True when an Origin/Referer URL points at a loopback hostname (port ignored).
 │   ├── context.py                  # Ring 0: Pure stdlib execution context (ExecutionFrame), atomic file writes, and stateless utilities
 │   │   ├── def is_test_mode()      # Returns True when running under a test runner or isolated test sandbox.
-│   │   ├── class ExecutionFrame    # Slotted execution frame bound to contextvars across HTTP, IPC, Worker and CLI calls; carries the call's origin (ui, public, mcp, routine, agent, worker, cli) and baggage.
-│   │   ├── def execution_frame(workspace_id, transport, method, payload, ...) # Context manager binding an ExecutionFrame; enforces sticky public origin, merges baggage, and resolves tenants.
+│   │   ├── def register_origin_pass_through() # [stale?] DI Interface: Host wrapper modules (an SDK's ctx.call) skipped when naming the call site of a missing origin.
+│   │   ├── def set_missing_origin_reporter(reporter_fn) # DI Interface: Registers the callable (call_site, message) that reports a missing origin in a running host.
+│   │   ├── def origin_may(permission, action) # True when the active origin's class grants permission.
+│   │   ├── def require_origin_permission(permission, action) # [stale?] Raises PermissionError unless the active origin's class grants permission (see ORIGIN_PERMISSIONS).
+│   │   ├── def require_human_origin(action) # Raises PermissionError unless a person started the active call ('ui' or 'cli').
+│   │   ├── def require_origin(action) # Returns the active origin, handling a missing one as a bug (raised under test mode, reported otherwise).
+│   │   ├── def start_thread(target, args, kwargs) # Starts a one-off thread that carries the starter's context (origin, workspace and baggage), which Python does not copy.
+│   │   ├── def start_timer(interval, target, args, kwargs) # Starts a daemon timer that runs target under the starter's context (see start_thread).
+│   │   ├── class ExecutionFrame    # [stale?] Slotted execution frame bound to contextvars across HTTP, IPC, Worker and CLI calls; carries the call's origin (ui, public, mcp, routine, agent, worker, cli) and baggage.
+│   │   ├── def execution_frame(workspace_id, transport, method, payload, ...) # [stale?] Context manager binding an ExecutionFrame; enforces sticky public origin, merges baggage, and resolves tenants.
 │   │   ├── def get_current_frame() # Returns the currently active ExecutionFrame on this context/thread, or None.
 │   │   ├── def get_current_origin() # Who started the active call chain ('ui', 'worker', or a host-set origin such as 'mcp'), or None outside a frame.
 │   │   ├── def get_current_baggage() # Returns a shallow copy of the active ExecutionFrame's domain-agnostic baggage dictionary.
@@ -88,9 +99,7 @@ akasa/
 │   │   ├── def build_tree_dict(file_paths) # Builds a nested dictionary representing a directory hierarchy from a list of file paths.
 │   │   ├── def generate_ascii_tree(file_paths) # Renders an ASCII directory tree string from a list of file paths.
 │   │   ├── def resolve_dag_wavefronts(items, id_key, parents_key, order_key) # Compiles a list of node dictionaries into level-order topological wavefronts (generations) using stdlib graphlib.TopologicalSorter.
-│   │   ├── def extract_template_variables(text) # Scans text for {{ var }} or {{ var | default }} placeholders (including {{ macro_var }}), ignoring system multipliers and wordcount tags.
-│   │   ├── def interpolate_template_variables(text, values, resolver) # Inside-out template variable interpolator for {{ var }}, {{ var | fallback_var | default }}, and nested placeholders.
-│   │   └── def reset()             # Resets Ring 0 context state and purges all registered BoundedCache instances for isolated test harnesses.
+│   │   └── def reset()             # [stale?] Resets Ring 0 context state and purges all registered BoundedCache instances for isolated test harnesses.
 │   ├── db.py                       # Ring 2: Thread-local SQLite connection pool and WAL schema migrations
 │   │   ├── class Row(sqlite3.Row)  # A query result row: sqlite3.Row (read by column name or position, unpacks to its values) plus a dict-style get().
 │   │   ├── def set_db_physics_resolvers(physics_fn, all_workspaces_fn) # DI Interface: Ring 2 state module binds workspace physics resolvers so db.py has zero upward dependencies.
@@ -112,9 +121,10 @@ akasa/
 │   │   ├── class SettingsUpdateResponse(TypedDict) # Response schema returned on extension settings mutation.
 │   │   ├── class JobManager        # [stale?] Extension-scoped background worker and lifecycle management interface.
 │   │   ├── def get_registered_capabilities() # Returns a shallow copy of the global transport-agnostic capability registry.
+│   │   ├── def is_machine_callable(cap_id, method) # [stale?] The one answer to 'may a machine call this?' (Layer 1).
 │   │   ├── class DatabaseWrapper   # Lightweight ORM/CRUD wrapper for centralized SQLite access.
-│   │   ├── class ExtensionContext  # Pre-scoped context object injected into all SDK routes.
-│   │   └── class AkasaExtension    # Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations for kernel extensions.
+│   │   ├── class ExtensionContext  # [stale?] Pre-scoped context object injected into all SDK routes.
+│   │   └── class AkasaExtension    # [stale?] Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations for kernel extensions.
 │   ├── hooks.py                    # Priority event bus (HookRegistry) and authorization engine
 │   │   ├── class HookPayload_MutateWorkspaceConfig(TypedDict) # Payload for mutate_workspace_config hook.
 │   │   ├── class HookPayload_VFSMutated(TypedDict) # Payload for vfs_mutated background telemetry broadcast.
@@ -130,6 +140,10 @@ akasa/
 │   │   └── class HookRegistry      # [stale?] The central Event Bus for the Akasa Micro-Kernel; background hooks run with the emitter's origin.
 │   ├── merge.py                    # The three-way text merge, rewritten as one algorithm that also exists line for line in sutram's JavaScript (issue #18).
 │   │   └── def three_way_merge_text(base_text, disk_text, incoming_text) # Deterministic 3-Way Text Merger (Base -> Disk vs. Base -> Incoming).
+│   ├── origins.py                  # New: the origin vocabulary (classes, permission table, MissingOriginError) moved out of context.py, which re-exports it.
+│   │   ├── def origin_class(origin) # 'human', 'system' or 'machine'.
+│   │   ├── class AuthorityRefusal(PermissionError) # The active origin may not do this (an audience, configuration or secret check said no): a refusal to report, as 403 over HTTP.
+│   │   └── class MissingOriginError(PermissionError) # A call reached an authority check with no origin.
 │   ├── process.py                  # Volume-sandboxed process manager and execution wrapper
 │   │   ├── def set_job_output_opener(opener_fn) # DI Interface: binds the job-owned output file opener without creating a process <-> workers import cycle.
 │   │   ├── class JobCancelledError(RuntimeError) # Raised when an immediate job is cancelled before or during child process execution.
@@ -140,18 +154,24 @@ akasa/
 │   │   ├── def execute_binary(cmd, cwd, env, check, ...) # [stale?] Universal binary execution wrapper resolving PATH, venv and module CLI fallbacks; strips the boot token, passes shell commands through as written, and kills the whole process tree on timeout.
 │   │   └── class ProcessManager    # Volume-sandboxed subprocess runner enforcing workspace directory boundaries.
 │   ├── py.typed                    # PEP 561 marker for static typing compliance
+│   ├── security.py                 # The core security extension: the settings hub shows where the master key lives and its fingerprint, with human-only Copy key (security/key/r...
 │   ├── settings.py                 # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
 │   │   ├── def get_registered_settings_schemas(workspace_id) # Evaluates and returns all registered declarative settings schemas for the target workspace.
-│   │   ├── class SettingsManager   # Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes.
+│   │   ├── class SettingsManager   # [stale?] Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes.
 │   │   └── class StoreManager      # Scoped key-value JSON persistence manager for extension data.
 │   ├── state.py                    # Ring 2: Workspace physics, extension enablement, and causal parsed-object JSON configuration cache
+│   │   ├── def register_secret_file_name() # Names a file the host keeps secrets in, so writing, moving or deleting it in a control directory needs write_secret.
+│   │   ├── def register_configuration_files() # DI Interface: Adds JSON file names whose writes are configuration (people and 'system' only).
+│   │   ├── def resolve_global_key_path(control_dir_name) # Returns the global master_key.txt path, isolating test sandboxes from mutating Path.home().
+│   │   ├── def config_write_permission_for(filepath) # [stale?] The permission a write to filepath needs: 'write_secret', 'write_configuration', or None for any other file.
+│   │   ├── def require_config_write_permission() # Raises PermissionError when the active origin may not write (save, move or delete) one of these files.
 │   │   ├── def heal_daemon_config_files(remove_legacy_system_json) # Kernel-level daemon config healer: Synchronizes any legacy system.json into workspaces.json and host.json.
 │   │   ├── def get_system_index_path() # Returns the canonical path to the daemon's workspaces.json routing index.
 │   │   ├── def get_daemon_host_config_path() # Returns the canonical path to the daemon's host.json settings file.
 │   │   ├── def get_json_cache_stats() # Returns telemetry statistics for the internal BoundedCache-backed JSON configuration cache.
 │   │   ├── def get_kernel_memory_telemetry() # Combines VFS read/write cache statistics and JSON config cache statistics with registered BoundedCache stats into a single telemetry dict.
 │   │   ├── def load_json_config(filepath, default_fallback) # Reads and parses a JSON configuration file backed by the VFS Read-Your-Writes cache and BoundedCache.
-│   │   ├── def save_json_config(filepath, data, workspace_id) # Stages a JSON configuration write onto the VFS pipeline and updates the BoundedCache parsed object cache atomically.
+│   │   ├── def save_json_config(filepath, data, workspace_id) # [stale?] Stages a JSON configuration write onto the VFS pipeline and updates the BoundedCache parsed object cache atomically.
 │   │   ├── def get_workspace_physics(workspace_id) # Resolves the canonical (config_path, workspace_root) 2-tuple for a tenant workspace.
 │   │   ├── def get_physics_for(workspace_id) # Alias for get_workspace_physics(workspace_id).
 │   │   ├── def get_tenant_control_dir(workspace_id) # Returns the control directory path for the specified tenant workspace.
@@ -164,9 +184,13 @@ akasa/
 │   │   ├── def is_extension_enabled(ext_name, workspace_id) # Returns True if ext_name is a core module or enabled in the active workspace's extensions list.
 │   │   ├── def resolve_sandbox_path(filepath, workspace_id) # Tier 1 Safe Path Resolution: Prevents directory traversal breakouts.
 │   │   ├── def resolve_system_artifact_path(filepath, workspace_id) # Safely resolves a system artifact path inside active or registered tenant control directories.
-│   │   └── def reset()             # Purges the JSON configuration BoundedCache and load_config TTL cache for isolated test harnesses.
+│   │   └── def reset()             # [stale?] Purges the JSON configuration BoundedCache and load_config TTL cache for isolated test harnesses.
 │   ├── sync.py                     # Ring 3: Kernel state heartbeat and system delta calculator
 │   │   └── def get_system_deltas(workspace_id, since_ts) # Calculates lightweight system deltas and collects domain-specific signatures.
+│   ├── templates.py                # Template placeholders ({{ var }}, {{ var | fallback | default }}) shared by hosts' prompt and routine templates, moved out of akasa/context....
+│   │   ├── def register_template_vocabulary() # A host names its template words: reserved macros and prefixes are never user variables (a fallback naming a prefix that ends in '.' is a run...
+│   │   ├── def extract_template_variables(text) # [stale?] Scans text for {{ var }} or {{ var | default }} placeholders (including {{ macro_var }}), ignoring system multipliers and wordcount tags.
+│   │   └── def interpolate_template_variables(text, values, resolver) # [stale?] Inside-out template variable interpolator for {{ var }}, {{ var | fallback_var | default }}, and nested placeholders.
 │   ├── types.py                    # Tier 1 type definitions, protocols, and event contracts
 │   │   ├── class FileMutationPayload(TypedDict) # Payload emitted by VFS mutation events.
 │   │   ├── class JobProgressPayload(TypedDict) # Payload tracking background worker progress.
@@ -180,6 +204,7 @@ akasa/
 │   ├── utils.py                    # Ring 2: Unified compatibility facade re-exporting Ring 0 (context) and Ring 2 (state)
 │   ├── vfs.py                      # Ring 2: Virtual File System, volume router, and async write queue
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
+│   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
 │   │   ├── def set_vfs_artifact_path_resolver(resolver_fn) # DI Interface: Ring 2 state module binds resolve_system_artifact_path so vfs.py has zero upward dependencies.
 │   │   ├── def has_pending_vfs_write(resolved_path) # Returns True if resolved_path currently has an un-flushed write in _VFS_PENDING_WRITES.
 │   │   ├── def read_cached_physical_text(resolved_path, bypass_read_cache) # Unified Ring 2 Read-Your-Writes primitive: Inspects _VFS_PENDING_WRITES first (returning (-seq, content)), then _VFS_READ_CACHE (verifying s...
@@ -202,10 +227,10 @@ akasa/
 │   │   ├── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
 │   │   ├── def is_protected_vfs_target(filepath, workspace_id, is_absolute_artifact) # True when filepath (or, given a workspace, the physical path it resolves to) is a host-protected target or would shadow one.
 │   │   ├── def execute_confirmed_protected_write(workspace_id, filepath, content, data) # Writes or deletes one protected target for the host's human confirmation path; every other guard still applies.
-│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # Queues an atomic file move (rejecting public origins); a move touching a protected target goes to the host handler instead.
-│   │   ├── def execute_vfs_delete(workspace_id, filepath) # Queues an atomic file deletion (rejecting public origins); a protected target goes to the host handler instead.
-│   │   ├── def execute_vfs_bulk(workspace_id, operations) # Queues a batch of VFS operations for atomic commit (rejecting public origins); protected items go to the host handler and are listed under 'protected'.
-│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # Stages and queues an atomic file save (rejecting public origins); a protected target goes to the host handler and its answer is returned.
+│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # [stale?] Queues an atomic file move (rejecting public origins); a move touching a protected target goes to the host handler instead.
+│   │   ├── def execute_vfs_delete(workspace_id, filepath) # [stale?] Queues an atomic file deletion (rejecting public origins); a protected target goes to the host handler instead.
+│   │   ├── def execute_vfs_bulk(workspace_id, operations) # [stale?] Queues a batch of VFS operations for atomic commit (rejecting public origins); protected items go to the host handler and are listed under 'protected'.
+│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # [stale?] Stages and queues an atomic file save (rejecting public origins); a protected target goes to the host handler and its answer is returned.
 │   │   ├── def execute_vfs_save_physical(workspace_id, filepath, content, data, ...) # Executes physical disk write with fsync, permissions, and ledger commit.
 │   │   ├── class VFSTransaction    # Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations are never buffered and go to the host handler at once.
 │   │   └── class MemoryVFSTransaction(VFSTransaction) # Canonical in-memory VFSTransaction backed by a dict (`files`), implementing the full VFS contract without disk I/O.
@@ -220,8 +245,8 @@ akasa/
 │       │   ├── def run_parallel(fn, items, max_workers) # Executes `fn(item)` across `items` using the shared bounded Akasa I/O ThreadPoolExecutor with contextvars propagation and deterministically closes thread-local SQLite co...
 │       │   ├── def wait_for_jobs(workspace_id, prefix, job_id, timeout) # Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses.
 │       │   ├── def register_callback(ext_name, callback_name, func, raw_func) # Extensions register their background functions here to be triggered by the Metronome.
-│       │   ├── def submit_job(job_id, ext_name, callback_name, interval_ms, ...) # Schedules a recurring background task in the SQLite Ledger.
-│       │   ├── def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, ...) # Schedules a one-time delayed task.
+│       │   ├── def submit_job(job_id, ext_name, callback_name, interval_ms, ...) # [stale?] Schedules a recurring background task in the SQLite Ledger.
+│       │   ├── def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, ...) # [stale?] Schedules a one-time delayed task.
 │       │   ├── def cancel_job(job_id, workspace_id) # Cancels and removes a scheduled background job from the Metronome ledger.
 │       │   ├── def cancel_immediate_job(job_id, workspace_id) # [stale?] 1b stub: cancels a pending or processing immediate job and kills its process tree.
 │       │   ├── def pause_job(job_id, workspace_id) # Freezes a scheduled job in the Metronome ledger without deleting its record.
@@ -259,6 +284,7 @@ akasa/
 │       ├── 0014_host_protected_write_policy_and_execution_origin.md # ADR 0014: Host Policy for Protected Writes and Execution Origin
 │       ├── 0015_public_origin_readonly_vfs_bounded_cache_and_baggage.md # ADR 0015: Public-Origin Read-Only VFS Boundary, Ring 0 BoundedCache, ExecutionFrame Baggage Propagation, and MemoryVFSTransaction│       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       ├── 0016_immediate_job_cancellation_scratch_confinement_and_streaming_output.md # ADR 0016: Immediate-Job Cancellation, Job-Owned Scratch Confinement, Streaming Process Output, and Ring 4 Settings Extraction.
+│       ├── 0017_origins_and_authority.md # ADR 0017, Origins and Authority: every call carries an origin, inherited and never invented; one predicate for what machines may call; confi...
 │       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       │   ├── 0001_domain_agnostic_ioc_and_process_sandboxing.md # ADR 0001: Domain-Agnostic Inversion of Control & Process Sandboxing
 │       │   ├── 0002_thread_safe_caching_sse_bus_and_vfs_barriers.md # ADR 0002: Thread-Safe Caching, SSE Event Bus, and Non-Blocking VFS Barriers
@@ -284,6 +310,9 @@ akasa/
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
     └── unit/                       # Behavioral unit tests for the Akasa kernel
         ├── __init__.py             # Unit test package initialization
+        ├── authority_support.py    # Shared sandbox for the origin and authority tests: a temporary root, control directory, master key path and mounted volume, with per-test ho...
+        │   ├── def kernel_name(module, name) # Returns module.name, or None when the plan has not added it yet.
+        │   └── class AuthoritySandbox(unittest.TestCase) # Temporary root, control directory, master key path and a mounted 'alpha' volume for the default workspace.
         ├── test_auth_credentials.py # Tests for the durable, stdlib-only credential store and the lazy boot token built on it
         │   ├── class TestCredentialStore(unittest.TestCase) # credentials.py creates, reads, rotates and verifies the session token with owner-only files.
         │   └── class TestBootToken(unittest.TestCase) # get_boot_token: an explicit environment token wins; otherwise the durable token under the daemon's control dir.
@@ -291,28 +320,45 @@ akasa/
         │   ├── class TestPeerClassification(unittest.TestCase) # S1: classify_peer is the single source of truth for request origin and fails closed on any proxy signal.
         │   ├── class TestBootstrapAndHostGate(unittest.TestCase) # S1: /auth/bootstrap only grants localhost trust to direct loopback requests; the gate rejects foreign Hosts.
         │   └── class TestForwardedHeaderMembraneRule(unittest.TestCase) # S1: the FORWARDED_HEADER_MEMBRANE fitness rule keeps forwarding-header reads inside akasa/auth/peer.py.
+        ├── test_authority_review_fixes.py # New: one test per blind-review finding in akasa.
+        │   ├── class TestLayerOneReviewFixes(AuthoritySandbox) # [comment required]
+        │   ├── class TestLayerZeroReviewFixes(AuthoritySandbox) # [comment required]
+        │   ├── class TestConfigurationGateReviewFixes(AuthoritySandbox) # [comment required]
+        │   ├── class TestMasterKeyReviewFixes(AuthoritySandbox) # [comment required]
+        │   ├── class TestFixReviewFindings(AuthoritySandbox) # The review of the fixes (Neon high, 12-08).
+        │   ├── class TestCumulativeReviewFindings(AuthoritySandbox) # Carbon medium's review of the whole change (12-08).
+        │   ├── class TestBlindWholeReviewFindings(AuthoritySandbox) # Carbon medium's blind review of the whole change (12-08).
+        │   ├── class TestSecondBlindWholeReviewFindings(AuthoritySandbox) # Carbon medium's second blind review of the whole change (12-08).
+        │   ├── class TestThirdBlindWholeReviewFindings(AuthoritySandbox) # Carbon medium's third blind review of the whole change (12-08).
+        │   └── class TestFourthBlindWholeReviewFindings(AuthoritySandbox) # Carbon medium's fourth blind review of the whole change (12-08).
         ├── test_bounded_cache_baggage_and_public_origin.py # Behavioral unit tests for Ring 0 BoundedCache, ExecutionFrame baggage propagation, public-origin read-only VFS enforcement, MemoryVFSTransac...
         │   ├── class TestBoundedCache(unittest.TestCase) # BoundedCache enforces LRU capacity, revision matching, monotonic TTL, defensive cloning, and reset purging.
-        │   ├── class TestExecutionFrameBaggageAndWorkers(unittest.TestCase) # ExecutionFrame baggage merges across nested frames, run_parallel(), and worker job payloads.
-        │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
+        │   ├── class TestExecutionFrameBaggageAndWorkers(unittest.TestCase) # [stale?] ExecutionFrame baggage merges across nested frames, run_parallel(), and worker job payloads.
+        │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # [stale?] Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
         ├── test_event_bus_barrier.py # Tests that the event-bus barrier waits for every background hook queued before it, reports a timeout, and that reset_state() waits for queue...
         │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
         ├── test_kernel_hardening.py # Unit tests for RFC 0048 VFS micro-batching, idempotency, slotted AkasaURI, hook auth caching, and SQLite PRAGMAs
         │   └── class TestAkasaKernelHardening(unittest.TestCase) # Behavioral unit tests for RFC 0048 Akasa Micro-Kernel hardening, VFS idempotency, and system isolation.
         ├── test_kiemma_isolation.py # 1b failing test for KIEMMA_IMPORT_ISOLATION in akasa's fitness suite (asserts the specific rule name fired).
         │   └── class TestKiemmaImportIsolation(unittest.TestCase) # Production code in akasa must never import kiemma (any import form).
+        ├── test_machine_authority.py # Layer 1 tests: per-method audience, is_machine_callable, the dispatch check in ctx.call, and settings routes human-only.
+        │   └── class TestMachineAuthority(AuthoritySandbox) # [comment required]
+        ├── test_master_key_boundary.py # Layers 2 and 3 in the kernel: no key in any schema, nothing created or written on read, describe/reveal/rotate human-only, rotation never st...
+        │   └── class TestMasterKeyBoundary(AuthoritySandbox) # [comment required]
+        ├── test_origins.py         # Layer 0 tests: every call carries an origin, inherited, never invented; a missing one fails closed and is reported; queued writes, jobs, hoo...
+        │   └── class TestOrigins(AuthoritySandbox) # [comment required]
         ├── test_process_tree_timeout.py # ProcessManager.run() and execute_binary(timeout=...) kill the whole process tree on timeout, and shell commands run as written.
         │   └── class TestProcessTreeTimeout(unittest.TestCase) # [stale?] A shell that backgrounds a long sleep leaves nothing running after its timeout.
         ├── test_protected_vfs_targets.py # Tests for host-registered protected VFS targets: whole-segment matching and import-shadowing paths
         │   └── class TestProtectedVfsTargets(unittest.TestCase) # register_protected_vfs_targets protects a module, everything that would shadow it, and nothing else.
         ├── test_protected_write_handler.py # Tests for the protected write handler, confirmed protected writes, and execution-frame origins (defaults, inheritance, jobs)
-        │   ├── class TestProtectedWriteHandler(unittest.TestCase) # Without a handler protected mutations are refused; with one, saves, deletes, moves, bulk items and transactions get its answer and nothing is written.
-        │   └── class TestExecutionFrameOrigin(unittest.TestCase) # Transport defaults, explicit origins, inheritance, and jobs running with the submitter's origin.
+        │   ├── class TestProtectedWriteHandler(unittest.TestCase) # [stale?] Without a handler protected mutations are refused; with one, saves, deletes, moves, bulk items and transactions get its answer and nothing is written.
+        │   └── class TestExecutionFrameOrigin(unittest.TestCase) # [stale?] Transport defaults, explicit origins, inheritance, and jobs running with the submitter's origin.
         ├── test_pytest_discovery_rule.py # Carry-over Item 7: 1b failing tests for akasa's PYTEST_DISCOVERY_MANDATE (all 6 forms + 3 negatives).
         │   ├── def test_akasa_pytest_discovery_mandate_catches_form(rel_path, source) # [comment required]
         │   └── def test_akasa_pytest_discovery_mandate_allows_valid_forms(rel_path, source) # Guard: TestCase subclasses with any name, conftest.py, and helper modules are allowed.
         ├── test_settings_is_set.py # Tests that SettingsManager.is_set distinguishes saved values from schema defaults in every scope
-        │   └── class TestSettingsIsSet(unittest.TestCase) # Verifies SettingsManager.is_set distinguishes saved values from schema defaults across every scope.
+        │   └── class TestSettingsIsSet(unittest.TestCase) # [stale?] Verifies SettingsManager.is_set distinguishes saved values from schema defaults across every scope.
         ├── test_test_mode_and_schema_migrations.py # Unit tests for akasa.context.is_test_mode() and akasa.db._schema_migrations recording.
         │   └── class TestIsTestModeAndSchemaMigrations(unittest.TestCase) # Verifies is_test_mode() flag sources and idempotent _schema_migrations column timestamps.
         ├── test_three_way_merge.py # Tests for the merge: one-sided and identical changes, edits to different and neighbouring lines, overlapping edits as conflicts that return...

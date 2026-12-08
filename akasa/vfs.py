@@ -11,7 +11,7 @@ import threading
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from typing import Optional, Dict, List, Tuple, Any, Callable, Set, Union
-from akasa.context import parse_uri, is_subpath, atomic_write_text, get_current_origin
+from akasa.context import parse_uri, is_subpath, atomic_write_text, get_current_origin, get_current_baggage, execution_frame
 from akasa.hooks import hooks
 from akasa.db import get_connection, _get_tenant_control_dir as get_tenant_control_dir, _get_all_workspace_ids as get_all_workspace_ids
 from akasa.uri import AkasaURI
@@ -35,6 +35,21 @@ def register_protected_vfs_targets(*targets: Union[str, Tuple[str, str]]) -> Non
                 _PROTECTED_VFS_TARGETS.add((ns, base))
             else:
                 _PROTECTED_VFS_TARGETS.add(("", norm))
+
+
+_WRITE_AUTHORIZER: Optional[Callable[..., None]] = None
+
+
+def set_vfs_write_authorizer(authorizer_fn: Optional[Callable[..., None]]) -> None:
+    """DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3). It is called with every physical
+    path a save, move or delete touches, and raises PermissionError when the active origin may not write one."""
+    global _WRITE_AUTHORIZER
+    _WRITE_AUTHORIZER = authorizer_fn
+
+
+def _authorize_write(*physical_paths) -> None:
+    if _WRITE_AUTHORIZER is not None:
+        _WRITE_AUTHORIZER(*[p for p in physical_paths if p])
 
 
 def set_vfs_artifact_path_resolver(resolver_fn: Callable[[str, Optional[str]], str]) -> None:
@@ -446,6 +461,15 @@ def resolve_physical_path(filepath, workspace_id="default", is_absolute_artifact
 _VFS_WRITE_QUEUE = queue.Queue()
 _VFS_WORKER_THREAD = None
 _VFS_SHUTDOWN_SIGNAL = threading.Event()
+def _enqueue_vfs_write(workspace_id, filepath, content, data) -> None:
+    """Queues a write for the commit thread with the writer's origin and baggage, so the hooks reacting to it run under them."""
+    data = dict(data or {})
+    data["_origin"] = get_current_origin()
+    data["_baggage"] = get_current_baggage()
+    _ensure_vfs_worker_alive()
+    _VFS_WRITE_QUEUE.put((workspace_id, filepath, content, data))
+
+
 def _ensure_vfs_worker_alive():
     """Guarantees the background VFS commit thread is running before queuing tasks or barriers."""
     if _VFS_WORKER_THREAD is None or not _VFS_WORKER_THREAD.is_alive():
@@ -553,46 +577,55 @@ def _vfs_commit_worker():
                     break
 
             ws_ledger_rows: Dict[str, List[Tuple[str, str, float]]] = {}
-            ws_mutations: Dict[str, List[Dict[str, Any]]] = {}
+            # Mutations are emitted per workspace as runs of one writer (origin and baggage), in the order they were
+            # made: the hooks reacting to a write run under its writer, and listeners see save, delete, save in order.
+            ws_runs: Dict[str, List[Tuple[Optional[str], Dict[str, Any], List[Dict[str, Any]]]]] = {}
             barriers_to_release = []
 
             for task in batch:
                 workspace_id, filepath, content, data = task
+                if not isinstance(data, dict):
+                    data = {}
+                action = data.get("action", "save")
+                if action == "barrier":
+                    if "barrier_event" in data:
+                        barriers_to_release.append(data["barrier_event"])
+                    continue
+                task_origin = data.pop("_origin", None)
+                task_baggage = data.pop("_baggage", None) or {}
+                ledger_rows = ws_ledger_rows.setdefault(workspace_id, [])
+                runs = ws_runs.setdefault(workspace_id, [])
+                if not runs or runs[-1][0] != task_origin or runs[-1][1] != task_baggage:
+                    runs.append((task_origin, task_baggage, []))
+                emitted_mutations = runs[-1][2]
                 try:
-                    action = data.get("action", "save")
-                    if action == "barrier":
-                        if "barrier_event" in data:
-                            barriers_to_release.append(data["barrier_event"])
-                        continue
-                    elif action == "bulk":
-                        ledger_rows = ws_ledger_rows.setdefault(workspace_id, [])
-                        emitted_mutations = ws_mutations.setdefault(workspace_id, [])
-                        for op_item in data.get("operations", []):
+                    # The write runs under its writer's origin, so pre_file_save hooks and audits see who asked for it.
+                    with execution_frame(workspace_id=workspace_id, transport="WORKER", origin=task_origin, baggage=task_baggage):
+                        if action == "bulk":
+                            for op_item in data.get("operations", []):
+                                _execute_single_vfs_op(
+                                    workspace_id,
+                                    op_item.get("action", "save"),
+                                    op_item.get("filepath", ""),
+                                    op_item.get("content", ""),
+                                    op_item,
+                                    ledger_rows,
+                                    emitted_mutations,
+                                )
+                        else:
                             _execute_single_vfs_op(
                                 workspace_id,
-                                op_item.get("action", "save"),
-                                op_item.get("filepath", ""),
-                                op_item.get("content", ""),
-                                op_item,
+                                action,
+                                filepath,
+                                content,
+                                data,
                                 ledger_rows,
                                 emitted_mutations,
                             )
-                    else:
-                        ledger_rows = ws_ledger_rows.setdefault(workspace_id, [])
-                        emitted_mutations = ws_mutations.setdefault(workspace_id, [])
-                        _execute_single_vfs_op(
-                            workspace_id,
-                            action,
-                            filepath,
-                            content,
-                            data,
-                            ledger_rows,
-                            emitted_mutations,
-                        )
                 except Exception as e:
                     print(f"❌ [VFS Pipeline] Background operation failed for {filepath}: {e}")
                     try:
-                        hooks.emit_background('system_error', source="VFS Pipeline", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(data) if isinstance(data, dict) else json.dumps({"data": str(data)}), workspace_id=workspace_id)
+                        hooks.emit_system_error(source="VFS Pipeline", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(data, default=str), workspace_id=workspace_id)
                     except Exception: pass
 
             for ws_id, rows in ws_ledger_rows.items():
@@ -606,10 +639,11 @@ def _vfs_commit_worker():
                         db_conn.commit()
                     except Exception as db_err:
                         print(f"❌ [VFS Pipeline] Ledger batch commit failed for workspace {ws_id}: {db_err}")
-            for ws_id, muts in ws_mutations.items():
-                if muts:
+            for ws_id, runs in ws_runs.items():
+                emissions = [({"workspace_id": ws_id, "mutations": muts}, origin, baggage) for origin, baggage, muts in runs if muts]
+                if emissions:
                     try:
-                        hooks.emit_background('vfs_mutated', workspace_id=ws_id, mutations=muts)
+                        hooks.emit_background_in_order('vfs_mutated', emissions)
                     except Exception as emit_err:
                         print(f"❌ [VFS Pipeline] vfs_mutated emission failed for workspace {ws_id}: {emit_err}")
 
@@ -745,10 +779,11 @@ def execute_vfs_move(workspace_id, filepath, dest_path):
         return {"status": "error", "message": "Public routes are strictly read-only."}, 403
     if str(filepath).startswith("ws://") or str(dest_path).startswith("ws://"):
         return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
-    if _protected_hit(filepath, dest_path):
-        return _route_protected_mutation("move", workspace_id, filepath, dest_path=dest_path)
     resolved_src = _resolve_physical_path(filepath, workspace_id)
     resolved_dest = _resolve_physical_path(dest_path, workspace_id)
+    _authorize_write(resolved_src, resolved_dest)
+    if _protected_hit(filepath, dest_path, resolved_src, resolved_dest):
+        return _route_protected_mutation("move", workspace_id, filepath, dest_path=dest_path)
     src_text = None
     if resolved_src:
         with VFSTransaction(workspace_id) as vfs:
@@ -756,8 +791,7 @@ def execute_vfs_move(workspace_id, filepath, dest_path):
     seq = _stage_pending_write(resolved_src, _VFS_TOMBSTONE)
     if resolved_dest and src_text is not None:
         seq = _stage_pending_write(resolved_dest, src_text)
-    _ensure_vfs_worker_alive()
-    _VFS_WRITE_QUEUE.put((workspace_id, filepath, "", {"action": "move", "dest_path": dest_path, "_pending_seq": seq}))
+    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "move", "dest_path": dest_path, "_pending_seq": seq})
     return {"status": "accepted", "message": f"File move queued."}, 202
 def execute_vfs_delete(workspace_id, filepath):
     if get_current_origin() == "public":
@@ -765,11 +799,11 @@ def execute_vfs_delete(workspace_id, filepath):
     if str(filepath).startswith("ws://"):
         return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
     resolved_path = _resolve_physical_path(filepath, workspace_id)
+    _authorize_write(resolved_path)
     if _protected_hit(filepath, resolved_path):
         return _route_protected_mutation("delete", workspace_id, filepath)
     seq = _stage_pending_write(resolved_path, _VFS_TOMBSTONE)
-    _ensure_vfs_worker_alive()
-    _VFS_WRITE_QUEUE.put((workspace_id, filepath, "", {"action": "delete", "_pending_seq": seq}))
+    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "delete", "_pending_seq": seq})
     return {"status": "accepted", "message": f"File deletion queued."}, 202
 
 def execute_vfs_bulk(workspace_id, operations):
@@ -777,12 +811,16 @@ def execute_vfs_bulk(workspace_id, operations):
         return {"status": "error", "message": "Public routes are strictly read-only."}, 403
     sanitized = []
     protected_results = []
+    for op in operations:  # every item is checked before any is staged: a refused bulk write leaves nothing behind
+        if not str(op.get("filepath", "")).startswith("ws://") and not str(op.get("dest_path", "")).startswith("ws://"):
+            is_abs = op.get("is_absolute_artifact")
+            _authorize_write(*(_resolve_physical_path(p, workspace_id, is_abs) for p in (op.get("filepath"), op.get("dest_path")) if p))
     for op in operations:
         fp = op.get("filepath", "")
         dest = op.get("dest_path", "")
         if str(fp).startswith("ws://") or str(dest).startswith("ws://"):
             continue
-        if _protected_hit(fp, dest):
+        if _protected_hit(fp, dest, *(_resolve_physical_path(p, workspace_id, op.get("is_absolute_artifact")) for p in (fp, dest) if p)):
             body, status = _route_protected_mutation(
                 op.get("action", "save"), workspace_id, fp, dest_path=dest or None, content=op.get("content"), data=op,
             )
@@ -809,8 +847,7 @@ def execute_vfs_bulk(workspace_id, operations):
             res_p = _resolve_physical_path(fp, workspace_id, is_abs)
             op_copy["_pending_seq"] = _stage_pending_write(res_p, op_copy.get("content", ""))
         sanitized.append(op_copy)
-    _ensure_vfs_worker_alive()
-    _VFS_WRITE_QUEUE.put((workspace_id, "", "", {"action": "bulk", "operations": sanitized}))
+    _enqueue_vfs_write(workspace_id, "", "", {"action": "bulk", "operations": sanitized})
     result = {"status": "accepted", "message": f"Bulk operation ({len(sanitized)} item(s)) queued.", "operations": sanitized}
     if protected_results:
         result["protected"] = protected_results
@@ -823,6 +860,8 @@ def execute_vfs_save(workspace_id, filepath, content, data=None):
         print(f"🛑 [VFS Security] Write dropped: Virtual mount '{filepath}' is strictly read-only.")
         return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}
     resolved_path = _resolve_physical_path(filepath, workspace_id, data.get("is_absolute_artifact"))
+    _authorize_write(resolved_path, _resolve_physical_path(data["delete_source"], workspace_id, data.get("is_absolute_artifact"))
+                     if data.get("delete_source") else None)
     if _protected_hit(filepath, resolved_path, data.get("delete_source")):
         body, _status = _route_protected_mutation(
             "delete" if data.get("action") == "delete" else "save", workspace_id, filepath, content=content, data=data,
@@ -845,8 +884,7 @@ def execute_vfs_save(workspace_id, filepath, content, data=None):
         data["_pending_seq"] = _stage_pending_write(resolved_path, content)
         record_vfs_ancestor(workspace_id, resolved_path or filepath, content)
 
-    _ensure_vfs_worker_alive()
-    _VFS_WRITE_QUEUE.put((workspace_id, filepath, content, data))
+    _enqueue_vfs_write(workspace_id, filepath, content, data)
     return {"status": "accepted", "message": f"File {filepath} queued for atomic background commit."}
 def execute_vfs_save_physical(workspace_id, filepath, content, data, defer_events=False):
     resolved_path = _resolve_physical_path(filepath, workspace_id, data.get("is_absolute_artifact"))

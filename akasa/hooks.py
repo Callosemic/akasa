@@ -6,7 +6,7 @@ import traceback
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TypedDict, Optional, List, Dict, Any, Union, Callable
-from akasa.context import resolve_active_tenant, execution_frame, get_current_origin
+from akasa.context import resolve_active_tenant, execution_frame, get_current_origin, get_current_baggage, set_missing_origin_reporter
 from akasa.events import sse_bus
 
 # --- EVENT BUS PAYLOAD CONTRACTS ---
@@ -217,7 +217,7 @@ class HookRegistry:
                             # Prevent infinite recursion if the system_error hook itself fails
                             if event_name != 'system_error':
                                 safe_payload = {k: str(v) if not isinstance(v, (str, int, float, bool, type(None))) else v for k, v in kwargs.items()}
-                                self.emit_background('system_error', source=f"Hook:{event_name}:{cb.__name__}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(safe_payload), workspace_id=wid)
+                                self.emit_system_error(source=f"Hook:{event_name}:{cb.__name__}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(safe_payload), workspace_id=wid)
                         except Exception: pass
             return results
         finally:
@@ -301,49 +301,80 @@ class HookRegistry:
             return True
         finally:
             release.set()
+    def emit_system_error(self, **kwargs):
+        """Reports an error as the host's own upkeep ('system'), whatever frame the failure happened in (or none)."""
+        with execution_frame(workspace_id=kwargs.get("workspace_id"), origin="system"):
+            self.emit_background('system_error', **kwargs)
+
     def emit_background(self, event_name, *args, **kwargs):
         """Dispatches long-running hooks to a background thread to prevent blocking."""
+        self._submit_background(event_name, [(args, kwargs, get_current_origin(), get_current_baggage())])
+
+    def emit_background_in_order(self, event_name, emissions):
+        """Dispatches several emissions of one event to one background thread, in order, so listeners see them in
+        that order. Each emission is (kwargs, origin, baggage): its hooks run under that origin and baggage."""
+        self._submit_background(event_name, [((), kwargs, origin, baggage) for kwargs, origin, baggage in emissions])
+
+    def _submit_background(self, event_name, emissions):
+        runners = [r for r in (self._background_runner(event_name, *e) for e in emissions) if r is not None]
+        if not runners:
+            return
+
+        def _run_all():
+            try:
+                for run in runners:
+                    run()
+            finally:
+                if self._thread_cleanup_fn is not None:
+                    self._thread_cleanup_fn()
+
+        try:
+            self._bg_executor.submit(_run_all)
+        except RuntimeError:
+            threading.Thread(target=_run_all, daemon=True).start()
+
+    def _background_runner(self, event_name, args, kwargs, emitter_origin, emitter_baggage):
+        """Prepares one background emission; None when no hook listens. Hooks keep the emitter's origin and baggage."""
         if event_name == 'config_mutated':
             self.clear_auth_cache(kwargs.get('workspace_id'))
         if event_name in self._sse_passthrough_events:
             safe_payload = {k: v for k, v in kwargs.items() if isinstance(v, (str, int, float, bool, list, dict))}
             sse_bus.emit_sse(event_name, safe_payload)
-
+        with self._lock:
+            if not self._hooks.get(event_name, []):
+                return None
         workspace_ids = self._resolve_target_workspaces(event_name, kwargs)
-        # Background hooks keep the origin of the code that emitted the event.
-        emitter_origin = get_current_origin()
 
         def _run_hooks():
-            try:
-                for wid in workspace_ids:
-                    with execution_frame(workspace_id=wid, transport="WORKER", origin=emitter_origin):
-                        kwargs['workspace_id'] = wid
-                        with self._lock:
-                            callbacks = [cb for _, cb in self._hooks.get(event_name, [])]
-                        for cb in callbacks:
-                            if not self._is_authorized_cached(cb, event_name, wid):
-                                continue
+            for wid in workspace_ids:
+                with execution_frame(workspace_id=wid, transport="WORKER", origin=emitter_origin, baggage=emitter_baggage):
+                    kwargs['workspace_id'] = wid
+                    with self._lock:
+                        callbacks = [cb for _, cb in self._hooks.get(event_name, [])]
+                    for cb in callbacks:
+                        if not self._is_authorized_cached(cb, event_name, wid):
+                            continue
+                        try:
+                            cb(*args, **kwargs)
+                        except Exception as e:
+                            print(f"⚠️ [Event Bus] Error in async '{event_name}' callback {cb.__name__}: {e}")
                             try:
-                                cb(*args, **kwargs)
-                            except Exception as e:
-                                print(f"⚠️ [Event Bus] Error in async '{event_name}' callback {cb.__name__}: {e}")
-                                try:
-                                    if event_name != 'system_error':
-                                        safe_payload = {k: str(v) if not isinstance(v, (str, int, float, bool, type(None))) else v for k, v in kwargs.items()}
-                                        self.emit_background('system_error', source=f"AsyncHook:{event_name}:{cb.__name__}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(safe_payload), workspace_id=wid)
-                                except Exception:
-                                    pass
-            finally:
-                if self._thread_cleanup_fn is not None:
-                    self._thread_cleanup_fn()
+                                if event_name != 'system_error':
+                                    safe_payload = {k: str(v) if not isinstance(v, (str, int, float, bool, type(None))) else v for k, v in kwargs.items()}
+                                    self.emit_system_error(source=f"AsyncHook:{event_name}:{cb.__name__}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps(safe_payload), workspace_id=wid)
+                            except Exception:
+                                pass
 
-        with self._lock:
-            has_callbacks = bool(self._hooks.get(event_name, []))
-        if has_callbacks:
-            try:
-                self._bg_executor.submit(_run_hooks)
-            except RuntimeError:
-                threading.Thread(target=_run_hooks, daemon=True).start()
+        return _run_hooks
 
 # The Singleton Event Bus
 hooks = HookRegistry()
+
+
+def _report_missing_origin(call_site: str, message: str) -> None:
+    """Reports a call without an origin to the system-error stream (once per call site; see akasa.context)."""
+    hooks.emit_system_error(source="Origins", error_type="MissingOriginError", message=message,
+                          traceback="", payload=json.dumps({"call_site": call_site}))
+
+
+set_missing_origin_reporter(_report_missing_origin)

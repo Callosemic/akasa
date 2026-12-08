@@ -42,6 +42,7 @@ from akasa.context import (
     resolve_dag_wavefronts,
     extract_template_variables,
     interpolate_template_variables,
+    register_template_vocabulary,
 )
 from akasa.state import (
     heal_daemon_config_files,
@@ -63,6 +64,7 @@ from akasa.state import (
     is_extension_enabled,
     resolve_sandbox_path,
     resolve_system_artifact_path,
+    register_secret_file_name,
 )
 _cwd = _akasa_context._cwd
 

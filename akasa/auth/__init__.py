@@ -1,6 +1,7 @@
 import os
 import hmac
 import json
+import hashlib
 import shutil
 import socket
 import secrets
@@ -13,52 +14,96 @@ from akasa.context import (
     get_daemon_cwd,
     get_control_dir_name,
     atomic_write_bytes,
-    is_test_mode,
+    require_human_origin,
 )
 from akasa.auth import credentials as _credentials
 from akasa.auth.peer import classify_peer, is_loopback_origin
 from akasa.hooks import hooks
 from akasa.state import (
     load_config,
-    load_json_config,
     save_json_config,
     get_all_workspace_ids,
     get_tenant_control_dir,
-    get_daemon_host_config_path,
+    resolve_global_key_path as _resolve_global_key_path,
 )
+from akasa.vfs import sync_vfs_barrier
 
 auth_bp = Blueprint('auth', __name__)
-def _resolve_global_key_path(control_dir_name: str) -> Path:
-    """Returns the global master_key.txt path, isolating test sandboxes from mutating Path.home()."""
-    override = os.environ.get("AKASA_MASTER_KEY_PATH")
-    if override:
-        return Path(override)
-    if is_test_mode():
-        return Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
-    return Path.home().joinpath(control_dir_name, "master_key.txt")
-def get_master_key():
+_PREVIOUS_KEY_NAME = "master_key.previous.txt"
+# Rotation and every secret write in akasa hold this lock, so a rotation never re-encrypts a vault that is changing.
+SECRET_VAULT_LOCK = threading.RLock()
+def _key_in(path: Path) -> bytes:
+    """The key stored in path, stripped, or b'' when the file is missing, blank or unreadable."""
+    try:
+        return path.read_bytes().strip() if path.exists() else b""
+    except OSError:
+        return b""
+
+
+def _active_master_key_path() -> Path:
+    """The file the active key lives in: a legacy workspace-local key when one exists, else the global key."""
     control_dir_name = get_control_dir_name()
-    global_key_path = _resolve_global_key_path(control_dir_name)
     local_key_path = Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
+    if _key_in(local_key_path):
+        return local_key_path
+    return _resolve_global_key_path(control_dir_name)
 
-    # Safe Migration: If a legacy local key exists...
-    if local_key_path.exists() and os.path.getsize(local_key_path) > 0:
-        # If no global key exists yet, elevate this local key to be the global key
-        if not global_key_path.exists():
-            global_key_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(local_key_path.as_posix(), global_key_path.as_posix())
-            return global_key_path.read_bytes()
-        else:
-            # A global key already exists. This local key is different.
-            # We MUST keep using the local one here so we don't brick this specific workspace's secrets.
-            return local_key_path.read_bytes()
-    # Standard Global Key Generation/Loading (Atomic write with 0o600 permissions)
-    if not global_key_path.exists() or os.path.getsize(global_key_path) == 0:
-        key = Fernet.generate_key()
-        atomic_write_bytes(global_key_path.as_posix(), key, mode=0o600)
-        return key
 
-    return global_key_path.read_bytes()
+def _read_master_key_if_present() -> bytes:
+    """The active key, or b'' when none exists. Never creates one: keys are made on the first secret a person stores."""
+    return _key_in(_active_master_key_path())
+
+
+def describe_master_key() -> dict:
+    """Where the master key lives and its fingerprint, computed without creating or revealing anything."""
+    path = _active_master_key_path()
+    key = _read_master_key_if_present()
+    return {
+        "exists": bool(key),
+        "path": path.as_posix(),
+        "fingerprint": hashlib.sha256(key).hexdigest()[:16] if key else "",
+    }
+
+
+def reveal_master_key() -> str:
+    """Returns the master key for a person to copy (human origins only; never for a machine or for 'system')."""
+    require_human_origin("reveal the master encryption key")
+    key = _read_master_key_if_present()
+    if not key:
+        raise FileNotFoundError("No master key exists yet: one is made when the first secret is stored.")
+    try:
+        return key.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("The master key file is not text; it may be damaged.") from None
+
+
+def get_master_key():
+    """The active key, creating or moving the key file if needed, under SECRET_VAULT_LOCK so a rotation never races it."""
+    with SECRET_VAULT_LOCK:
+        control_dir_name = get_control_dir_name()
+        global_key_path = _resolve_global_key_path(control_dir_name)
+        local_key_path = Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
+
+        # Safe Migration: If a legacy local key exists...
+        if _key_in(local_key_path):
+            # If no global key exists yet, elevate this local key to be the global key
+            if not global_key_path.exists():
+                global_key_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(local_key_path.as_posix(), global_key_path.as_posix())
+                return global_key_path.read_bytes()
+            else:
+                # A global key already exists. This local key is different.
+                # We MUST keep using the local one here so we don't brick this specific workspace's secrets.
+                return local_key_path.read_bytes()
+        # Standard Global Key Generation/Loading (Atomic write with 0o600 permissions)
+        if not _key_in(global_key_path):
+            key = Fernet.generate_key()
+            atomic_write_bytes(global_key_path.as_posix(), key, mode=0o600)
+            return key
+
+        return global_key_path.read_bytes()
+
+
 def _get_fallback_master_keys() -> list:
     """Returns a deduplicated list of candidate Fernet keys across active and default control directories."""
     control_dir_name = get_control_dir_name()
@@ -76,18 +121,22 @@ def _get_fallback_master_keys() -> list:
     except Exception:
         pass
 
-    for c_dir in candidate_dirs:
-        for base in search_bases:
-            p = base.joinpath(c_dir, "master_key.txt")
-            try:
-                if p.exists() and os.path.getsize(p) > 0:
-                    k = p.read_bytes().strip()
-                    if k and k not in seen:
-                        seen.add(k)
-                        candidates.append(k)
-            except Exception:
-                pass
+    paths = [base.joinpath(c_dir, "master_key.txt") for c_dir in candidate_dirs for base in search_bases]
+    # A rotation interrupted between writing the new key and the last vault leaves the previous key beside it.
+    global_key = _resolve_global_key_path(control_dir_name)
+    paths += [global_key, *_previous_key_files()]
+    for p in paths:
+        k = _key_in(p)
+        if k and k not in seen:
+            seen.add(k)
+            candidates.append(k)
     return candidates
+
+
+def _previous_key_files() -> list:
+    """The keys an unfinished rotation kept (master_key.previous*.txt beside the global and the active key)."""
+    dirs = dict.fromkeys([_resolve_global_key_path(get_control_dir_name()).parent, _active_master_key_path().parent])
+    return sorted(p for d in dirs if d.exists() for p in d.glob("master_key.previous*.txt"))
 
 def ensure_master_key_on_disk() -> bytes:
     """Synchronously guarantees the Fernet master key exists on disk."""
@@ -101,11 +150,10 @@ def decrypt_secret(val: str) -> str:
     if not val or not val.startswith("v1:"):
         return val
     token_bytes = val[3:].encode('utf-8')
-    primary_key = get_master_key().strip()
-    if not primary_key:
-        print("⚠️ [Security] Cannot decrypt secret: master_key.txt is empty or missing.")
-        return ""
+    primary_key = _read_master_key_if_present()
     try:
+        if not primary_key:
+            raise InvalidToken()  # no main key: the keys a rotation kept may still read it
         return Fernet(primary_key).decrypt(token_bytes).decode('utf-8')
     except (InvalidToken, ValueError) as primary_err:
         for alt_key in _get_fallback_master_keys():
@@ -115,72 +163,126 @@ def decrypt_secret(val: str) -> str:
                 return Fernet(alt_key).decrypt(token_bytes).decode('utf-8')
             except Exception:
                 continue
-        reason = "master_key.txt key mismatch (InvalidToken)" if isinstance(primary_err, InvalidToken) else f"corrupt secret payload ({primary_err})"
+        reason = ("master_key.txt is missing" if not primary_key else "master_key.txt key mismatch (InvalidToken)"
+                  if isinstance(primary_err, InvalidToken) else f"corrupt secret payload ({primary_err})")
         print(f"⚠️ [Security] Failed to decrypt secret in secrets.json: {reason}.")
         return ""
-def rotate_master_key(new_key_str: str) -> bool:
-    """Validates a new Fernet key, re-encrypts all workspace secrets.json files, and updates master_key.txt."""
-    if not new_key_str or not isinstance(new_key_str, str):
-        return False
-    clean_key = new_key_str.strip()
-    old_key_bytes = get_master_key().strip()
-    if clean_key.encode('utf-8') == old_key_bytes:
-        return True
+class MasterKeyRotationError(RuntimeError):
+    """Rotation refused (nothing written), or stopped with the previous key kept so no secret is stranded."""
 
-    new_fernet = Fernet(clean_key.encode('utf-8'))
-    old_fernet = Fernet(old_key_bytes)
 
-    def _reencrypt_obj(obj):
-        if isinstance(obj, dict):
-            return {k: _reencrypt_obj(v) for k, v in obj.items()}
-        elif isinstance(obj, list):
-            return [_reencrypt_obj(v) for v in obj]
-        elif isinstance(obj, str) and obj.startswith("v1:"):
+def _new_key_bytes(new_key) -> bytes:
+    if new_key is None:
+        return Fernet.generate_key()
+    if isinstance(new_key, str):
+        new_key = new_key.encode("utf-8")
+    if not isinstance(new_key, bytes):
+        raise TypeError("The new master key must be text or bytes.")
+    key = new_key.strip()
+    if not key:
+        raise ValueError("The new master key is blank; give a key, or none to generate one.")
+    Fernet(key)  # raises ValueError on a malformed key, before anything is touched
+    return key
+
+
+def rotate_master_key(new_key=None) -> dict:
+    """Replaces the master key and re-encrypts every workspace's secrets.json (human origins only).
+
+    Every vault is read from disk and re-encrypted in memory first; if any can't be read or any value can't be
+    decrypted with a known key, nothing is written. Then each key a vault may still need (the current one, and any
+    an unfinished rotation kept) stays on disk until every vault is written and read back under the new key.
+    With no key given, a new one is generated.
+    """
+    require_human_origin("rotate the master encryption key")
+    new_key_bytes = _new_key_bytes(new_key)
+    new_fernet = Fernet(new_key_bytes)
+    with SECRET_VAULT_LOCK:
+        old_key = _read_master_key_if_present()
+        if old_key == new_key_bytes and not _previous_key_files():  # kept keys mean an unfinished rotation: finish it
+            return {"rotated": False, "fingerprint": describe_master_key()["fingerprint"], "workspaces": 0}
+        candidate_fernets = []
+        for k in dict.fromkeys(k for k in [old_key, *_get_fallback_master_keys()] if k):
             try:
-                plain = old_fernet.decrypt(obj[3:].encode('utf-8')).decode('utf-8')
-                return "v1:" + new_fernet.encrypt(plain.encode('utf-8')).decode('utf-8')
+                candidate_fernets.append(Fernet(k))
             except Exception:
-                return obj
-        return obj
+                continue
+        failures = []
 
-    for ws_id in get_all_workspace_ids():
-        try:
-            ctrl_dir = get_tenant_control_dir(ws_id)
-            secrets_path = Path(ctrl_dir).joinpath("secrets.json").as_posix()
-            if os.path.exists(secrets_path):
-                s_data = load_json_config(secrets_path, {})
-                if s_data:
-                    rotated_data = _reencrypt_obj(s_data)
-                    save_json_config(secrets_path, rotated_data, workspace_id=ws_id)
-        except Exception as e:
-            print(f"⚠️ [Security] Failed to re-encrypt secrets for workspace '{ws_id}': {e}")
-    control_dir_name = get_control_dir_name()
-    global_key_path = _resolve_global_key_path(control_dir_name)
-    local_key_path = Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
-    target_path = local_key_path if local_key_path.exists() else global_key_path
-    atomic_write_bytes(target_path.as_posix(), clean_key.encode('utf-8'), mode=0o600)
-    return True
+        def _reencrypt(obj, ws_id):
+            if isinstance(obj, dict):
+                return {k: _reencrypt(v, ws_id) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_reencrypt(v, ws_id) for v in obj]
+            if isinstance(obj, str) and obj.startswith("v1:"):
+                for f in candidate_fernets:
+                    try:
+                        return "v1:" + new_fernet.encrypt(f.decrypt(obj[3:].encode("utf-8"))).decode("utf-8")
+                    except Exception:
+                        continue
+                failures.append(ws_id)
+            return obj
+
+        planned = []
+        for ws_id in get_all_workspace_ids():
+            try:
+                sync_vfs_barrier(ws_id)  # queued secret writes reach disk before the vault is read
+            except (TimeoutError, RuntimeError) as exc:
+                raise MasterKeyRotationError(f"Rotation refused, nothing written: workspace {ws_id}'s writes didn't settle ({exc}).") from exc
+            secrets_path = Path(get_tenant_control_dir(ws_id)).joinpath("secrets.json")
+            if not secrets_path.exists():
+                continue
+            try:
+                data = json.loads(secrets_path.read_text(encoding="utf-8") or "{}")
+            except (OSError, ValueError):
+                failures.append(ws_id)
+                continue
+            if data:
+                planned.append((ws_id, secrets_path, _reencrypt(data, ws_id)))
+        if failures:
+            raise MasterKeyRotationError(
+                f"Rotation refused, nothing written: workspace(s) {sorted(set(failures))} hold a vault that can't be "
+                "read or a secret that can't be decrypted with any known key."
+            )
+        key_path = _active_master_key_path()
+        if old_key:  # kept beside any key an unfinished rotation left, never over it
+            previous_path = key_path.with_name(_PREVIOUS_KEY_NAME)
+            if _key_in(previous_path) not in (b"", old_key):
+                previous_path = key_path.with_name(f"master_key.previous.{hashlib.sha256(old_key).hexdigest()[:16]}.txt")
+            atomic_write_bytes(previous_path.as_posix(), old_key, mode=0o600)
+        atomic_write_bytes(key_path.as_posix(), new_key_bytes, mode=0o600)
+        stranded = []
+        for ws_id, secrets_path, rotated in planned:
+            save_json_config(secrets_path.as_posix(), rotated, workspace_id=ws_id)
+            try:
+                sync_vfs_barrier(ws_id)
+            except (TimeoutError, RuntimeError):
+                pass  # the read-back below decides
+            if not _vault_matches(secrets_path, rotated):
+                stranded.append(ws_id)
+        if stranded:
+            raise MasterKeyRotationError(
+                f"Rotation stopped: the vault of workspace(s) {sorted(stranded)} was not written. The previous key is "
+                "kept beside the new one, so every secret still decrypts; rotate again to finish."
+            )
+        for kept in _previous_key_files():
+            kept.unlink(missing_ok=True)
+        return {"rotated": True, "fingerprint": describe_master_key()["fingerprint"], "workspaces": len(planned)}
+
+
+def _vault_matches(secrets_path: Path, expected: dict) -> bool:
+    """True when the vault on disk is exactly what rotation wrote (the vfs queue reports no write failures)."""
+    try:
+        return json.loads(secrets_path.read_text(encoding="utf-8")) == expected
+    except (OSError, ValueError):
+        return False
+
+
 security_bp = None
 
 
 def get_security_blueprint():
     """Returns the core security AkasaExtension blueprint bound by Ring 4 extension initialization."""
     return security_bp
-@hooks.on('security_settings_updated')
-def _on_security_settings_updated(workspace_id=None, **kwargs):
-    sys_path = get_daemon_host_config_path()
-    sys_data = load_json_config(sys_path, {})
-    sec_block = sys_data.get("security", {})
-    new_key = sec_block.pop("master_fernet_key", None) if isinstance(sec_block, dict) else None
-    if new_key is not None:
-        if not sec_block:
-            sys_data.pop("security", None)
-        save_json_config(sys_path, sys_data, workspace_id="default")
-        try:
-            rotate_master_key(new_key)
-        except Exception as e:
-            print(f"⚠️ [Security] Master key rotation rejected (invalid Fernet key): {e}")
-    return {"requires_refresh": False}
 _BOOT_TOKEN_LOCK = threading.Lock()
 
 

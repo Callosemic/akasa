@@ -14,6 +14,8 @@ from akasa.context import (
     clone_json_value,
     thread_safe_cache,
     is_subpath,
+    require_origin_permission,
+    is_test_mode,
 )
 from akasa.uri import AkasaURI
 from akasa.hooks import hooks
@@ -23,8 +25,98 @@ from akasa.vfs import (
     execute_vfs_save,
     get_vfs_cache_stats,
     set_vfs_artifact_path_resolver,
+    set_vfs_write_authorizer,
 )
 _HEAL_LOCAL = threading.local()
+# The files behind configuration (Layer 2) and the secret vault (Layer 3): these names, directly inside a control
+# directory (the daemon's or a workspace's), compared case-folded. Hosts register their own names.
+_BASE_CONFIGURATION_FILE_NAMES = frozenset({"host.json", "config.json", "workspaces.json", "workspace.settings.json", "repo.settings.json"})
+_CONFIGURATION_FILE_NAMES: typing.Set[str] = set(_BASE_CONFIGURATION_FILE_NAMES)
+_SECRET_FILE_NAMES = frozenset({"secrets.json"})
+_REGISTERED_SECRET_FILE_NAMES: typing.Set[str] = set()
+
+
+def register_secret_file_name(*names: str) -> None:
+    """Names a file the host keeps secrets in, so writing, moving or deleting it in a control directory needs write_secret."""
+    _REGISTERED_SECRET_FILE_NAMES.update(str(n) for n in names if n)
+
+
+def register_configuration_files(*names: str) -> None:
+    """DI Interface: Adds file names whose writes, inside a control directory, are configuration (people and 'system' only)."""
+    _CONFIGURATION_FILE_NAMES.update(str(n) for n in names if n)
+
+
+def _folded(path) -> str:
+    """A path compared by what it names: links resolved, case folded, in the platform's own separators."""
+    return os.path.normcase(os.path.realpath(str(path))).casefold()
+
+
+def resolve_global_key_path(control_dir_name: str) -> Path:
+    """Returns the global master_key.txt path, isolating test sandboxes from mutating Path.home()."""
+    override = os.environ.get("AKASA_MASTER_KEY_PATH")
+    if override:
+        return Path(override)
+    if is_test_mode():
+        return Path(get_daemon_cwd()).joinpath(control_dir_name, "master_key.txt")
+    return Path.home().joinpath(control_dir_name, "master_key.txt")
+
+
+def _known_control_dirs() -> typing.Tuple[typing.Set[str], bool]:
+    """The control directories akasa knows (the daemon's, the home one, the global key's, each workspace's), folded,
+    and whether the workspaces could be listed."""
+    name = get_control_dir_name()
+    dirs = {Path(get_daemon_cwd()).joinpath(name), Path.home().joinpath(name), resolve_global_key_path(name).parent}
+    try:
+        dirs.update(Path(get_tenant_control_dir(ws_id)) for ws_id in get_all_workspace_ids())
+        listed = True
+    except Exception:
+        listed = False
+    return {_folded(d) for d in dirs}, listed
+
+
+def _is_control_dir(folded_dir: str) -> bool:
+    known, listed = _known_control_dirs()
+    # The workspaces can't be listed: the known ones and any directory with the control dir's name count (fail closed).
+    return folded_dir in known or (not listed and os.path.basename(folded_dir) == get_control_dir_name().casefold())
+
+
+def config_write_permission_for(filepath) -> typing.Optional[str]:
+    """The permission a write to filepath needs: 'write_secret', 'write_configuration', or None for any other file.
+    A control directory itself (the daemon's, each workspace's and the one in the home directory), its key files,
+    registered secret files and everything under its auth/ hold secrets."""
+    if not filepath:
+        return None
+    folded = _folded(filepath)  # the file a link points at, so a link named note.txt is judged as its target
+    parent, name = os.path.dirname(folded), os.path.basename(folded)
+    if _is_control_dir(folded):
+        return "write_secret"
+    real = os.path.realpath(str(filepath))
+    if os.path.isdir(real):  # a directory holding a control directory: moving or deleting it takes the vault along
+        prefix = folded.rstrip(os.sep) + os.sep
+        if any(d.startswith(prefix) for d in _known_control_dirs()[0]) or os.path.isdir(os.path.join(real, get_control_dir_name())):
+            return "write_secret"
+    here = folded
+    while os.path.dirname(here) != here:  # auth/ in a control directory and everything under it, at any depth
+        if os.path.basename(here) == "auth" and _is_control_dir(os.path.dirname(here)):
+            return "write_secret"
+        here = os.path.dirname(here)
+    if name in {n.casefold() for n in _SECRET_FILE_NAMES | _REGISTERED_SECRET_FILE_NAMES} or (name.startswith("master_key") and name.endswith(".txt")):
+        needed = "write_secret"
+    elif name in {n.casefold() for n in _CONFIGURATION_FILE_NAMES}:
+        needed = "write_configuration"
+    else:
+        return None
+    return needed if _is_control_dir(parent) else None
+
+
+def require_config_write_permission(*filepaths) -> None:
+    """Raises PermissionError when the active origin may not write (save, move or delete) one of these files."""
+    for filepath in filepaths:
+        needed = config_write_permission_for(filepath)
+        if needed:
+            require_origin_permission(needed, f"write {Path(str(filepath)).name}")
+
+
 _JSON_CONFIG_CACHE = BoundedCache("json_config", max_entries=256)
 _CORE_MODULES: typing.Set[str] = set()
 
@@ -172,6 +264,7 @@ def load_json_config(filepath, default_fallback=None):
 def save_json_config(filepath, data, workspace_id=None):
     """Stages a JSON configuration write onto the VFS pipeline and updates the parsed object cache atomically."""
     norm_key = Path(filepath).as_posix()
+    require_config_write_permission(norm_key)  # raised here for every caller; the vfs save checks direct writes too
     content = json.dumps(data, indent=2)
 
     execute_vfs_save(
@@ -405,9 +498,12 @@ def reset() -> None:
     """Purges JSON configuration caches and load_config TTL cache for isolated test harnesses."""
     _JSON_CONFIG_CACHE.clear()
     load_config.clear_all()
+    _CONFIGURATION_FILE_NAMES.clear()  # back to the base names; a host registers its own again when it boots
+    _CONFIGURATION_FILE_NAMES.update(_BASE_CONFIGURATION_FILE_NAMES)
 
 
 # Wire Ring 2 state callbacks into Ring 1 (HookRegistry) and Ring 2 peers (db, vfs)
 hooks.set_hook_authorizer(_authorize_hook_callback)
 set_db_physics_resolvers(get_workspace_physics, get_all_workspace_ids)
 set_vfs_artifact_path_resolver(resolve_system_artifact_path)
+set_vfs_write_authorizer(require_config_write_permission)

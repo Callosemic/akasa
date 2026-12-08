@@ -21,6 +21,7 @@ import akasa.state as _akasa_state
 from akasa.state import register_core_module
 import akasa.workers as _akasa_workers
 import akasa.extension as _akasa_extension
+import akasa.security as _akasa_security  # registers the core 'security' extension and its key routes
 from akasa.auth import auth_bp, get_security_blueprint, get_boot_token
 import akasa.auth.credentials as _akasa_credentials
 import akasa.auth.peer as _akasa_peer
@@ -157,6 +158,7 @@ def init_app(
 
     @app.teardown_request
     def _akasa_reset_public_request_frame(exception=None):
+        # Closes the request's entry frame ('public' or 'ui') opened by the token gate.
         frame_cm = getattr(g, "_akasa_public_frame_cm", None)
         if frame_cm is not None:
             g._akasa_public_frame_cm = None
@@ -196,13 +198,18 @@ def init_app(
             or (allowed_prefixes and req_route.startswith(allowed_prefixes))
             or (allowed_suffixes and req_route.endswith(allowed_suffixes))
         ):
-            if not has_valid_token and req_route != "/auth/bootstrap":
-                cm = execution_frame(transport="HTTP", method=request.method, origin="public")
+            if req_route != "/auth/bootstrap":  # whoever holds the token is the person, on a public route too
+                cm = execution_frame(transport="HTTP", method=request.method, origin="ui" if has_valid_token else "public")
                 cm.__enter__()
                 g._akasa_public_frame_cm = cm
             return None
         if not has_valid_token:
             return jsonify({"error": "401 Unauthorized: Invalid or missing execution credentials."}), 401
+        # The HTTP entry names its caller: whoever holds the session token is the person ('ui'). Hosts that dispatch
+        # for someone else on an authenticated route (an MCP endpoint) open their own frame with that origin.
+        cm = execution_frame(transport="HTTP", method=request.method, origin="ui")
+        cm.__enter__()
+        g._akasa_public_frame_cm = cm
         return None
 
     if sse_route:
@@ -235,7 +242,9 @@ def boot(skip_if_reloader_parent: bool = False) -> None:
         return
 
     try:
-        hooks.emit("system_boot")
+        # Boot is the host's own upkeep: it runs as 'system', which may write configuration and nothing more.
+        with execution_frame(origin="system"):
+            hooks.emit("system_boot")
     except Exception as e:
         print(f"Warning: system_boot failed: {e}")
 def reset_state(cwd: Optional[str] = None, control_dir: Optional[str] = None) -> None:

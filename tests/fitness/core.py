@@ -15,6 +15,8 @@ KERNEL_RING_MAP = {
     "uri": 0,
     "context": 0,
     "merge": 0,
+    "templates": 0,
+    "origins": 0,
     "events": 1,
     "hooks": 1,
     "db": 2,
@@ -27,6 +29,7 @@ KERNEL_RING_MAP = {
     "auth": 4,
     "settings": 4,
     "extension": 4,
+    "security": 4,
 }
 
 class FitnessState:

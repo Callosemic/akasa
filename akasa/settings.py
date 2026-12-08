@@ -1,11 +1,13 @@
 """Multi-scoped settings (SettingsManager) and JSON store (StoreManager) for Akasa extensions."""
+import contextlib
 import inspect
 import os
 import shutil
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from akasa.auth import decrypt_secret, encrypt_secret
+from akasa.auth import SECRET_VAULT_LOCK, decrypt_secret, encrypt_secret
+from akasa.context import require_origin_permission
 from akasa.hooks import hooks
 from akasa.state import (
     get_daemon_host_config_path,
@@ -97,17 +99,9 @@ class SettingsManager:
                 ext_secrets = ext_secrets.get(repo, {})
             if key in ext_secrets:
                 val = ext_secrets[key]
-                decrypted = val
-                if isinstance(val, str) and val.startswith("v1:"):
-                    decrypted = decrypt_secret(val)
-                elif val:
-                    enc_val = encrypt_secret(str(val))
-                    if scope == 'repo' and repo:
-                        data.setdefault(self.ext_name, {}).setdefault(repo, {})[key] = enc_val
-                    else:
-                        data.setdefault(self.ext_name, {})[key] = enc_val
-                    save_json_config(filepath, data, self.workspace_id)
-                    decrypted = val
+                # Reading never writes: a plaintext value left in secrets.json is returned as it is and is encrypted
+                # the next time a person saves it.
+                decrypted = decrypt_secret(val) if isinstance(val, str) and val.startswith("v1:") else val
                 if mask_secrets:
                     return MASKED_SECRET_SENTINEL if decrypted else ""
                 return decrypted
@@ -148,26 +142,37 @@ class SettingsManager:
         found, _ = self._lookup_stored_plain(scope, key, repo)
         return found
 
+    def _require_write(self, fields) -> None:
+        """Layers 2 and 3: configuration is written by people and the host's own upkeep, secrets by people only.
+        A field holding a secure subfield at any depth holds secrets until the host's vault moves them, so it needs a person."""
+        for field in fields:
+            if _holds_secret(field):
+                require_origin_permission("write_secret", f"store the secret {self.ext_name}.{field.get('id')}")
+            else:
+                require_origin_permission("write_configuration", f"change the setting {self.ext_name}.{field.get('id')}")
+
     def set(self, key, value, repo=None):
         field = self._get_field_meta(key)
         if not field:
             return
+        if field.get('secure', False) and value == MASKED_SECRET_SENTINEL:
+            return  # the masked placeholder means "unchanged", as in update()
+        self._require_write([field])
         scope = field.get('scope', 'workspace')
         if field.get('secure', False):
-            if value == MASKED_SECRET_SENTINEL:
-                return
-            if value:
-                value = encrypt_secret(value)
-            control_dir = get_tenant_control_dir(self.workspace_id)
-            filepath = Path(control_dir).joinpath(self.secrets_filename).as_posix()
-            data = load_json_config(filepath, {})
-            if self.ext_name not in data:
-                data[self.ext_name] = {}
-            if scope == 'repo' and repo:
-                data[self.ext_name].setdefault(repo, {})[key] = value
-            else:
-                data[self.ext_name][key] = value
-            save_json_config(filepath, data, self.workspace_id)
+            with SECRET_VAULT_LOCK:  # a rotation never re-encrypts a vault mid-write
+                if value:
+                    value = encrypt_secret(value)
+                control_dir = get_tenant_control_dir(self.workspace_id)
+                filepath = Path(control_dir).joinpath(self.secrets_filename).as_posix()
+                data = load_json_config(filepath, {})
+                if self.ext_name not in data:
+                    data[self.ext_name] = {}
+                if scope == 'repo' and repo:
+                    data[self.ext_name].setdefault(repo, {})[key] = value
+                else:
+                    data[self.ext_name][key] = value
+                save_json_config(filepath, data, self.workspace_id)
         else:
             filepath = self._resolve_filepath(scope)
             data = load_json_config(filepath, {})
@@ -203,52 +208,75 @@ class SettingsManager:
         }
         buffers: Dict[str, dict] = {}
         dirty = set()
+        # Every permission is checked before anything is written, so a refused secret never leaves half an update.
+        self._require_write([f for f in self.schema if f.get('id') and f.get('id') in payload_dict
+                             and not (f.get('secure', False) and payload_dict[f.get('id')] == MASKED_SECRET_SENTINEL)])
 
         def _get_buffer(target_scope: str) -> dict:
             if target_scope not in buffers:
                 buffers[target_scope] = load_json_config(scope_paths[target_scope], {})
             return buffers[target_scope]
 
-        for field in self.schema:
-            k = field.get('id')
-            if not k or k not in payload_dict:
-                continue
-            val = payload_dict[k]
-            scope = field.get('scope', 'workspace')
-            if field.get('secure', False):
-                if val == MASKED_SECRET_SENTINEL:
+        writes_secret = any(f.get('secure', False) and f.get('id') in payload_dict
+                            and payload_dict[f.get('id')] != MASKED_SECRET_SENTINEL for f in self.schema)
+        # A rotation never re-encrypts a vault mid-write; plain configuration never waits for one.
+        with (SECRET_VAULT_LOCK if writes_secret else contextlib.nullcontext()):
+            for field in self.schema:
+                k = field.get('id')
+                if not k or k not in payload_dict:
                     continue
-                if val:
-                    val = encrypt_secret(val)
-                sec_buf = _get_buffer('secure')
-                sec_buf.setdefault(self.ext_name, {})
-                if scope == 'repo' and repo:
-                    sec_buf[self.ext_name].setdefault(repo, {})[k] = val
+                val = payload_dict[k]
+                scope = field.get('scope', 'workspace')
+                if field.get('secure', False):
+                    if val == MASKED_SECRET_SENTINEL:
+                        continue
+                    if val:
+                        val = encrypt_secret(val)
+                    sec_buf = _get_buffer('secure')
+                    sec_buf.setdefault(self.ext_name, {})
+                    if scope == 'repo' and repo:
+                        sec_buf[self.ext_name].setdefault(repo, {})[k] = val
+                    else:
+                        sec_buf[self.ext_name][k] = val
+                    dirty.add('secure')
                 else:
-                    sec_buf[self.ext_name][k] = val
-                dirty.add('secure')
-            else:
-                target = _get_buffer(scope)
-                if scope == 'daemon':
-                    if k in target and not isinstance(target[k], dict):
-                        target[k] = val
+                    target = _get_buffer(scope)
+                    if scope == 'daemon':
+                        if k in target and not isinstance(target[k], dict):
+                            target[k] = val
+                        else:
+                            target.setdefault(self.ext_name, {})[k] = val
+                    elif scope == 'repo':
+                        if repo:
+                            target.setdefault(repo, {}).setdefault(self.ext_name, {})[k] = val
                     else:
                         target.setdefault(self.ext_name, {})[k] = val
-                elif scope == 'repo':
-                    if repo:
-                        target.setdefault(repo, {}).setdefault(self.ext_name, {})[k] = val
-                else:
-                    target.setdefault(self.ext_name, {})[k] = val
-                dirty.add(scope)
+                    dirty.add(scope)
 
-        for dirty_scope in dirty:
-            save_json_config(scope_paths[dirty_scope], buffers[dirty_scope], self.workspace_id)
+            for dirty_scope in dirty:
+                save_json_config(scope_paths[dirty_scope], buffers[dirty_scope], self.workspace_id)
         if dirty:
             self._sync_vfs_barrier()
             hooks.emit('config_mutated', workspace_id=self.workspace_id)
 
     def _sync_vfs_barrier(self, timeout=5.0):
         _vfs_sync_barrier(self.workspace_id, timeout=timeout)
+
+
+def _holds_secret(field) -> bool:
+    """True when a field is secure or holds a secure subfield (item_schema, fields, columns), at any depth. A nested
+    schema that is not a list (a callable not yet materialized) counts as holding one: fail closed."""
+    if not isinstance(field, dict):
+        return False
+    if field.get('secure', False):
+        return True
+    for key in ('item_schema', 'fields', 'columns'):
+        nested = field.get(key)
+        if nested is None:
+            continue
+        if not isinstance(nested, (list, tuple)) or any(_holds_secret(sub) for sub in nested):
+            return True
+    return False
 
 
 class StoreManager:

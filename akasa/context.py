@@ -4,6 +4,10 @@ from graphlib import TopologicalSorter, CycleError
 from pathlib import Path
 import contextlib, contextvars, copy, ctypes, gc, json, os, re, socket, sys, threading, time, typing, unicodedata, weakref
 from akasa.uri import AkasaURI
+from akasa.templates import extract_template_variables, interpolate_template_variables, register_template_vocabulary  # re-exported: akasa.context API
+from akasa.origins import (  # re-exported: akasa.context API
+    HUMAN_ORIGINS, MACHINE_ORIGINS, ORIGIN_PERMISSIONS, SYSTEM_ORIGINS, AuthorityRefusal, MissingOriginError, origin_class,
+)
 
 try: import fcntl as _fcntl
 except ImportError: _fcntl = None
@@ -23,14 +27,105 @@ _FILE_LOCKS: typing.Dict[str, threading.RLock] = {}
 _TENANT_RESOLVER: typing.Optional[typing.Callable[[], typing.Optional[str]]] = None
 
 
-# Default origin of a frame that starts a call chain, by transport. Hosts set more specific origins explicitly
-# (for example 'mcp', 'routine' or 'agent') where they dispatch; nested frames inherit their caller's origin.
-DEFAULT_ORIGIN_BY_TRANSPORT: typing.Dict[str, str] = {
-    "HTTP": "ui",
-    "WORKER": "worker",
-    "CLI": "cli",
-    "IPC": "internal",
-}
+_MISSING_ORIGIN_REPORTER: typing.Optional[typing.Callable[[str, str], None]] = None
+_REPORTED_MISSING_ORIGIN_SITES: typing.Set[str] = set()
+_REPORTED_SITES_LOCK = threading.Lock()
+_AKASA_PACKAGE_DIR = os.path.normcase(os.path.dirname(os.path.abspath(__file__)))
+# The standard library's own wrappers, matched by full path so a host file named my_threading.py is not skipped.
+_PASS_THROUGH_FILES = frozenset(os.path.normcase(os.path.join(os.path.dirname(os.path.abspath(contextlib.__file__)), name))
+                                for name in ("contextlib.py", "functools.py", "threading.py"))
+_PASS_THROUGH_HOST_FILES: typing.Set[str] = set()
+
+
+def register_origin_pass_through(*filepaths: str) -> None:
+    """DI Interface: Host wrapper modules (an SDK's ctx.call) skipped when naming the call site of a missing origin."""
+    _PASS_THROUGH_HOST_FILES.update(os.path.normcase(os.path.abspath(fp)) for fp in filepaths if fp)
+
+
+def set_missing_origin_reporter(reporter_fn: typing.Optional[typing.Callable[[str, str], None]]) -> None:
+    """DI Interface: Registers the callable (call_site, message) that reports a missing origin in a running host."""
+    global _MISSING_ORIGIN_REPORTER
+    _MISSING_ORIGIN_REPORTER = reporter_fn
+
+
+def _origin_call_site() -> str:
+    """The first stack frame outside akasa: where the call without an origin came from."""
+    frame = sys._getframe(1)
+    while frame is not None:
+        filename = os.path.normcase(os.path.abspath(frame.f_code.co_filename))
+        if (not filename.startswith(_AKASA_PACKAGE_DIR + os.sep) and filename not in _PASS_THROUGH_FILES
+                and filename not in _PASS_THROUGH_HOST_FILES):
+            return f"{filename}:{frame.f_lineno}"
+        frame = frame.f_back
+    return "<unknown>"
+
+
+def _handle_missing_origin(action: str) -> None:
+    """Raises MissingOriginError under test mode; otherwise reports the call site once and lets the caller fail closed."""
+    site = _origin_call_site()
+    message = f"No origin for '{action}' at {site}: every call must say who started it (treated as machine)."
+    if is_test_mode():
+        raise MissingOriginError(message)
+    with _REPORTED_SITES_LOCK:
+        if site in _REPORTED_MISSING_ORIGIN_SITES:
+            return
+        _REPORTED_MISSING_ORIGIN_SITES.add(site)
+    print(f"⚠️ [Origins] {message}")
+    if _MISSING_ORIGIN_REPORTER is not None:
+        try:
+            _MISSING_ORIGIN_REPORTER(site, message)
+        except Exception:
+            pass
+
+
+def origin_may(permission: str, action: str) -> bool:
+    """True when the active origin's class grants permission. A missing origin is reported (raised under test mode)."""
+    origin = get_current_origin()
+    if origin is None:
+        _handle_missing_origin(action)
+    return permission in ORIGIN_PERMISSIONS.get(origin_class(origin), frozenset())
+
+
+def require_origin_permission(permission: str, action: str) -> None:
+    """Raises AuthorityRefusal (a PermissionError) unless the active origin's class grants permission (see ORIGIN_PERMISSIONS)."""
+    if not origin_may(permission, action):
+        origin = get_current_origin()
+        who = "a person or the host's own upkeep" if permission in ORIGIN_PERMISSIONS["system"] else "a person"
+        raise AuthorityRefusal(f"'{action}' needs {who}: refused for origin '{origin}' ({origin_class(origin)}).")
+
+
+def require_human_origin(action: str) -> None:
+    """Raises AuthorityRefusal (a PermissionError) unless a person started the active call ('ui' or 'cli'). 'system' is refused too."""
+    require_origin_permission("call_human_only", action)
+
+
+def require_origin(action: str) -> typing.Optional[str]:
+    """Returns the active origin, handling a missing one as a bug (raised under test mode, reported otherwise)."""
+    origin = get_current_origin()
+    if origin is None:
+        _handle_missing_origin(action)
+    return origin
+
+
+def start_thread(target: typing.Callable[..., typing.Any], args: typing.Sequence[typing.Any] = (),
+                 kwargs: typing.Optional[typing.Dict[str, typing.Any]] = None, *, name: typing.Optional[str] = None,
+                 daemon: bool = True) -> threading.Thread:
+    """Starts a one-off thread that carries the starter's context (origin, workspace and baggage), which Python does
+    not copy. A loop serving many callers must not use it: it would keep its first caller's frame for good."""
+    ctx = contextvars.copy_context()
+    thread = threading.Thread(target=ctx.run, args=(target, *args), kwargs=kwargs or {}, name=name, daemon=daemon)
+    thread.start()
+    return thread
+
+
+def start_timer(interval: float, target: typing.Callable[..., typing.Any], args: typing.Sequence[typing.Any] = (),
+                kwargs: typing.Optional[typing.Dict[str, typing.Any]] = None) -> threading.Timer:
+    """Starts a daemon timer that runs target under the starter's context (see start_thread)."""
+    ctx = contextvars.copy_context()
+    timer = threading.Timer(interval, ctx.run, args=(target, *args), kwargs=kwargs or {})
+    timer.daemon = True
+    timer.start()
+    return timer
 
 
 class ExecutionFrame:
@@ -44,7 +139,7 @@ class ExecutionFrame:
         self.transport, self.method = transport, method
         self.payload = payload if isinstance(payload, dict) else {}
         self.job_id = job_id
-        self.origin = origin or DEFAULT_ORIGIN_BY_TRANSPORT.get(transport, "internal")
+        self.origin = str(origin or "").strip() or None  # a blank origin is a missing one
         self.baggage = dict(baggage) if isinstance(baggage, dict) else {}
 
 
@@ -57,6 +152,7 @@ def execution_frame(workspace_id: typing.Optional[str] = None, transport: str = 
                     origin: typing.Optional[str] = None, baggage: typing.Optional[typing.Dict[str, typing.Any]] = None):
     """Context manager binding an active ExecutionFrame for transport-agnostic tenant, payload, origin, and baggage resolution."""
     prev = _CURRENT_FRAME.get()
+    origin = str(origin or "").strip() or None  # a blank origin is a missing one, so it inherits
     resolved_ws = workspace_id or (prev.workspace_id if prev else None) or resolve_active_tenant("default")
     merged_baggage = dict(prev.baggage) if (prev and prev.baggage) else {}
     if isinstance(baggage, dict):
@@ -83,7 +179,7 @@ def get_current_frame() -> typing.Optional[ExecutionFrame]:
 
 
 def get_current_origin() -> typing.Optional[str]:
-    """Who started the active call chain ('ui', 'worker', or a host-set origin such as 'mcp'), or None outside a frame."""
+    """Who started the active call chain ('ui', 'cli', 'system', 'mcp', ...), or None when no entry point named one."""
     frame = _CURRENT_FRAME.get()
     return frame.origin if frame is not None else None
 
@@ -675,120 +771,11 @@ def resolve_dag_wavefronts(
         sorter.done(*ready_ids)
 
     return wavefronts
-_TEMPLATE_VAR_RE = re.compile(r'\{\{\s*(?:macro_)?([a-zA-Z0-9_.\[\]-]+)(?:\s*\|\s*([^{}]*?))?\s*\}\}')
-_INNERMOST_MUSTACHE_RE = re.compile(r'\{\{\s*([^{}|]+?)(?:\s*\|\s*([^{}]*?))?\s*\}\}')
-_RESERVED_TEMPLATE_MACROS = frozenset({
-    "UNTIL", "triple", "inputs", "nodes", "item", "loop", "global", "sys",
-    "system_prompt", "user_message", "user_prompt", "context_block", "history_summary", "plan_uri",
-})
-_RESERVED_TEMPLATE_PREFIXES = ("wordcount_", "nodes.", "inputs.", "global.", "sys.", "item.", "loop.", "include_prompt:")
-
-
-def extract_template_variables(text: str) -> typing.List[typing.Dict[str, typing.Any]]:
-    """
-    Scans text for {{ var }} or {{ var | default }} placeholders (including {{ macro_var }}),
-    ignoring system multipliers, wordcount tags, and runtime orchestrator namespaces.
-    Returns a deduplicated list of {'name': str, 'default': Optional[str], 'required': bool, 'description': str}.
-    """
-    if not text or "{{" not in text:
-        return []
-    vars_map: typing.Dict[str, typing.Dict[str, typing.Any]] = {}
-    for m in _TEMPLATE_VAR_RE.finditer(text):
-        name = m.group(1).strip()
-        if (
-            not name
-            or "." in name
-            or "[" in name
-            or name.startswith(_RESERVED_TEMPLATE_PREFIXES)
-            or name in _RESERVED_TEMPLATE_MACROS
-        ):
-            continue
-        default_val = m.group(2).strip() if m.group(2) is not None else None
-        if default_val and default_val.startswith(_RESERVED_TEMPLATE_PREFIXES):
-            default_val = None
-        if name not in vars_map:
-            vars_map[name] = {
-                "name": name,
-                "default": default_val,
-                "required": default_val is None,
-                "description": f"Template parameter '{name}'" + (f" (default: {default_val})" if default_val else ""),
-            }
-        elif vars_map[name]["default"] is None and default_val is not None:
-            vars_map[name]["default"] = default_val
-            vars_map[name]["required"] = False
-            vars_map[name]["description"] = f"Template parameter '{name}' (default: {default_val})"
-    return list(vars_map.values())
-
-
-def interpolate_template_variables(
-    text: str,
-    values: typing.Optional[typing.Dict[str, typing.Any]] = None,
-    resolver: typing.Optional[typing.Callable[[str], typing.Any]] = None,
-) -> str:
-    """
-    Inside-out template variable interpolator for {{ var }}, {{ var | fallback_var | default }},
-    and nested {{ var | {{ fallback }} }} placeholders.
-    """
-    if not text or "{{" not in text:
-        return text or ""
-    normalized_vals: typing.Dict[str, typing.Any] = {}
-    for raw_k, raw_v in (values or {}).items():
-        if raw_v is None:
-            continue
-        clean_k = raw_k[len("macro_"):] if str(raw_k).startswith("macro_") else str(raw_k)
-        normalized_vals[clean_k] = raw_v
-
-    def _lookup(token: str) -> typing.Any:
-        clean_tok = token[len("macro_"):] if token.startswith("macro_") else token
-        if clean_tok in normalized_vals:
-            return normalized_vals[clean_tok]
-        if resolver is not None:
-            return resolver(clean_tok)
-        return None
-
-    def _format_val(val: typing.Any) -> str:
-        if isinstance(val, (dict, list)):
-            return json.dumps(val)
-        return str(val)
-
-    def _repl(match: typing.Match) -> str:
-        raw_head = (match.group(1) or "").strip()
-        if (
-            not raw_head
-            or raw_head.startswith(("wordcount_", "include_prompt"))
-            or raw_head in ("UNTIL", "triple")
-            or "*" in raw_head
-        ):
-            return match.group(0)
-        raw_tail = match.group(2)
-        candidates = [raw_head] + ([p.strip() for p in raw_tail.split("|")] if raw_tail is not None else [])
-        for idx, cand in enumerate(candidates):
-            if not cand:
-                continue
-            val = _lookup(cand)
-            if val is not None and val != "":
-                return _format_val(val)
-            # If this is the final pipe segment and not a runtime namespace reference, treat it as a literal default
-            if idx == len(candidates) - 1 and idx > 0:
-                if not cand.startswith(("nodes.", "inputs.", "global.", "sys.", "item.", "loop.")):
-                    return cand.strip("'\"")
-                return ""
-        return "" if resolver is not None else match.group(0)
-
-    current = text
-    for _ in range(4):
-        if "{{" not in current:
-            break
-        next_str = _INNERMOST_MUSTACHE_RE.sub(_repl, current)
-        if next_str == current:
-            break
-        current = next_str
-    return current
-
-
 def reset() -> None:
     """Resets Ring 0 context state and purges all registered BoundedCache instances for isolated test harnesses."""
     set_tenant_resolver(None)
+    with _REPORTED_SITES_LOCK:  # the pass-through files and the reporter stay: a host registers them once, at import
+        _REPORTED_MISSING_ORIGIN_SITES.clear()
     with _FILE_LOCKS_GUARD:
         _FILE_LOCKS.clear()
     with _REGISTERED_CACHES_LOCK:

@@ -72,7 +72,7 @@ class TestProtectedWriteHandler(unittest.TestCase):
 
     def test_the_handler_gets_the_mutation_and_its_answer_is_returned(self):
         set_protected_write_handler(self._hold)
-        with execution_frame(transport="HTTP"):
+        with execution_frame(transport="HTTP", origin="ui"):
             body = execute_vfs_save("default", self.target.as_posix(), "X = 1\n", ABSOLUTE)
         self.assertEqual(body, {"status": "pending_confirmation", "change_id": "c1"})
         request = self.requests[0]
@@ -138,19 +138,20 @@ class TestProtectedWriteHandler(unittest.TestCase):
 
 
 class TestExecutionFrameOrigin(unittest.TestCase):
-    def test_transport_defaults_explicit_origins_and_inheritance(self):
+    def test_explicit_origins_and_inheritance(self):
+        """Origins and Authority: entry points name the origin, nested frames inherit it, no transport invents one."""
         self.assertIsNone(get_current_origin())
-        with execution_frame(transport="HTTP"):
+        with execution_frame(transport="HTTP", origin="ui"):
             self.assertEqual(get_current_origin(), "ui")
             with execution_frame(transport="IPC"):
                 self.assertEqual(get_current_origin(), "ui", "a nested call keeps its caller's origin")
         with execution_frame(transport="HTTP", origin="mcp"):
             with execution_frame(transport="HTTP"):
-                self.assertEqual(get_current_origin(), "mcp", "an inner HTTP default never replaces an explicit origin")
+                self.assertEqual(get_current_origin(), "mcp", "an inner frame never replaces its caller's origin")
             with execution_frame(origin="routine"):
                 self.assertEqual(get_current_origin(), "routine")
         with execution_frame(transport="WORKER"):
-            self.assertEqual(get_current_origin(), "worker")
+            self.assertIsNone(get_current_origin(), "a transport never invents an origin")
 
     def test_jobs_run_with_the_submitter_origin(self):
         seen = []
@@ -168,8 +169,10 @@ class TestExecutionFrameOrigin(unittest.TestCase):
                 with execution_frame(transport="HTTP", origin="mcp"):
                     _ws, _conn, _now, args_json = akasa_workers._prepare_job_payload({}, "default")
                 self.assertEqual(json.loads(args_json)["_origin"], "mcp")
-                akasa_workers._execute_job("j1", "origin_probe", "capture", 0, 0, args_json)
-                self.assertEqual(seen, ["mcp"])
+                akasa_workers._execute_immediate_job("j1", "origin_probe", "capture", args_json, "default")
+                # A deferred job runs as 'scheduled' whoever scheduled it, whatever its stored row says.
+                akasa_workers._execute_job("j2", "origin_probe", "capture", 0, 0, args_json)
+                self.assertEqual(seen, ["mcp", "scheduled"])
             finally:
                 akasa.reset_state(cwd=orig_cwd, control_dir=orig_ctrl or ".akasa")
 

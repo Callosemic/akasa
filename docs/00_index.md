@@ -22,6 +22,7 @@ This directory contains the core architectural specifications, integration contr
 * **[ADR 0014: Host Policy for Protected Writes and Execution Origin](./adrs/0014_host_protected_write_policy_and_execution_origin.md)**
 * **[ADR 0015: Public-Origin Read-Only VFS Boundary, Ring 0 BoundedCache, ExecutionFrame Baggage Propagation, and MemoryVFSTransaction](./adrs/0015_public_origin_readonly_vfs_bounded_cache_and_baggage.md)**
 * **[ADR 0016: Immediate-Job Cancellation, Job-Owned Scratch Confinement, Streaming Process Output, and Ring 4 Settings Extraction](./adrs/0016_immediate_job_cancellation_scratch_confinement_and_streaming_output.md)**
+* **[ADR 0017: Origins and Authority](./adrs/0017_origins_and_authority.md)**
 
 ### Superseded Records
 * **[ADR 0003: OpenAPI Reflection, DAG Step Orchestration, and System Error Hooks](./adrs/superseded/0003_openapi_reflection_dag_orchestration_and_error_hooks.md)** *(Superseded by ADR 0010)*

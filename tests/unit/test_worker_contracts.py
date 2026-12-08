@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import akasa
 import akasa.utils as akasa_utils
+from akasa.context import execution_frame
 from akasa.db import get_connection
 from akasa.extension import AkasaExtension
 from akasa.process import _CANCELLED_JOB_IDS, execute_binary
@@ -63,6 +64,10 @@ class TestAkasaWorkerContracts(unittest.TestCase):
             encoding="utf-8",
         )
         _init_worker_schema(self.workspace_id)
+        # Submitting a job needs an origin (Origins and Authority); these tests act as a person at the command line.
+        frame = execution_frame(workspace_id=self.workspace_id, origin="cli")
+        frame.__enter__()
+        self.addCleanup(frame.__exit__, None, None, None)
 
     def tearDown(self):
         akasa.reset_state(cwd=self.orig_cwd, control_dir=self.orig_env_ctrl or ".akasa")
@@ -634,10 +639,9 @@ class TestAkasaWorkerContracts(unittest.TestCase):
 
     def test_write_scratch_files_uses_active_tenant_when_omitted(self):
         """Issue #26: write_scratch_files defaults workspace_id to active tenant."""
-        from akasa.context import execution_frame as _ef
         scratch = self.control_dir / "cache" / "tenant_default_scratch"
         create_scratch_dir(scratch.as_posix(), {}, workspace_id=self.workspace_id)
-        with _ef(workspace_id=self.workspace_id):
+        with execution_frame(workspace_id=self.workspace_id):
             write_scratch_files(scratch.as_posix(), {"ok.txt": "yes"})
         self.assertEqual((scratch / "ok.txt").read_text(encoding="utf-8"), "yes")
 

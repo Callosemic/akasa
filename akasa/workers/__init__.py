@@ -15,6 +15,8 @@ from akasa.context import (
     execution_frame,
     get_current_baggage,
     get_current_origin,
+    origin_class,
+    require_origin,
     sniff_tenant_id,
     reclaim_process_memory,
     resolve_dag_wavefronts,
@@ -448,25 +450,31 @@ def register_callback(ext_name, callback_name, func, raw_func=None):
         pass
 
 
-def _prepare_job_payload(args_json, workspace_id):
+# Deferred work (recurring, delayed, or resumed after a restart) holds no one's authority: it runs as 'scheduled'.
+SCHEDULED_ORIGIN = "scheduled"
+
+
+def _prepare_job_payload(args_json, workspace_id, deferred=False):
     if not workspace_id:
         workspace_id = sniff_tenant_id()
     workspace_id = workspace_id or "default"
     _init_worker_schema(workspace_id)
     conn = get_connection("workers", workspace_id=workspace_id)
     now = time.time()
-    if isinstance(args_json, dict):
-        args_payload = dict(args_json)
+    if args_json is None or (isinstance(args_json, str) and not args_json.strip()):
+        args_payload = {}
     else:
-        args_payload = json.loads(args_json or "{}")
-    if isinstance(args_payload, dict) and "_workspace_id" not in args_payload:
-        args_payload["_workspace_id"] = workspace_id
-    # A job keeps the origin of whoever submitted it, so work started by a person is not mistaken for background work.
-    submitter_origin = get_current_origin()
-    if isinstance(args_payload, dict) and submitter_origin:
-        args_payload["_origin"] = submitter_origin
+        args_payload = dict(args_json) if isinstance(args_json, dict) else json.loads(args_json) if isinstance(args_json, str) else args_json
+    if not isinstance(args_payload, dict):
+        raise ValueError(f"A job's arguments must be a JSON object, not {type(args_payload).__name__}.")
+    args_payload.setdefault("_workspace_id", workspace_id)
+    # An immediate job keeps the origin of whoever submitted it; a caller-supplied '_origin' is always discarded.
+    args_payload.pop("_origin", None)
+    job_origin = SCHEDULED_ORIGIN if deferred else require_origin("submit a job")
+    if job_origin:
+        args_payload["_origin"] = job_origin
     submitter_baggage = get_current_baggage()
-    if isinstance(args_payload, dict) and submitter_baggage:
+    if submitter_baggage:
         args_payload["_baggage"] = submitter_baggage
     serialized_json = json.dumps(args_payload)
     return workspace_id, conn, now, serialized_json
@@ -480,7 +488,7 @@ def submit_job(job_id, ext_name, callback_name, interval_ms, args_json="{}", jit
     """
     if _shutdown_event.is_set():
         return False
-    workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id)
+    workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id, deferred=True)
     conn.execute("""
         INSERT OR REPLACE INTO jobs (id, ext_name, callback_name, interval_ms, jitter_ms, next_run_at, status, args_json)
         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
@@ -501,7 +509,7 @@ def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, args_json="{}
     now = time.time()
     next_run = now + (delay_ms / 1000.0)
 
-    workspace_id, conn, _, args_json = _prepare_job_payload(args_json, workspace_id)
+    workspace_id, conn, _, args_json = _prepare_job_payload(args_json, workspace_id, deferred=True)
     conn.execute("""
         INSERT OR REPLACE 
         INTO jobs (id, ext_name, callback_name, interval_ms, jitter_ms, next_run_at, status, args_json)
@@ -572,6 +580,11 @@ def resume_job(job_id, workspace_id=None, reset_timer=True):
         cursor = conn.execute("UPDATE jobs SET status='pending' WHERE id=?", (job_id,))
     conn.commit()
     return cursor.rowcount > 0
+def _coalescing_class(origin):
+    """The origins whose jobs may join each other: an origin class, with 'public' kept apart from other machines."""
+    return "public" if origin == "public" else origin_class(origin)
+
+
 def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", workspace_id=None, coalesce=False, job_category="system_background"):
     """Drops a task directly into the active ThreadPoolExecutor and logs its lifecycle for UI polling."""
     if _shutdown_event.is_set():
@@ -588,12 +601,19 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
         if existing:
             return existing['id']
     elif coalesce:
-        existing = conn.execute(
-            "SELECT id FROM immediate_jobs WHERE ext_name=? AND callback_name=? AND status IN ('pending', 'processing')",
+        # Coalescing by name joins only a job started by the same class of origin: a machine never joins a person's
+        # job, and a read-only 'public' request never joins a machine that writes.
+        submitter_class = _coalescing_class(json.loads(args_json).get("_origin"))
+        for existing in conn.execute(
+            "SELECT id, args_json FROM immediate_jobs WHERE ext_name=? AND callback_name=? AND status IN ('pending', 'processing')",
             (ext_name, callback_name)
-        ).fetchone()
-        if existing:
-            return existing['id']
+        ).fetchall():
+            try:
+                existing_origin = json.loads(existing["args_json"] or "{}").get("_origin")
+            except Exception:
+                existing_origin = None
+            if _coalescing_class(existing_origin) == submitter_class:
+                return existing['id']
     # Seed the initial artifact with chain context so the UI knows its place in the pipeline
     initial_artifact = {}
     is_dag_or_chain = False
@@ -693,7 +713,7 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
     """Executes an immediate job and manages its lifecycle in the ledger."""
     func = _callbacks.get(f"{ext_name}:{callback_name}")
     kwargs = {}
-    job_origin = None
+    job_origin = SCHEDULED_ORIGIN  # a row stored before jobs carried an origin: a machine, never a person
     job_baggage = None
     if args_json:
         try:
@@ -702,7 +722,7 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
                 kwargs = parsed
                 if "_workspace_id" in kwargs:
                     target_ws = kwargs.pop("_workspace_id")
-                job_origin = kwargs.pop("_origin", None)
+                job_origin = str(kwargs.pop("_origin", None) or "").strip() or SCHEDULED_ORIGIN
                 job_baggage = kwargs.pop("_baggage", None)
         except Exception as e:
             print(f"⚠️ [Worker] Failed to parse args_json for {job_id}: {e}")
@@ -752,7 +772,7 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
             try:
                 # args_json might not be valid JSON if it failed parsing
                 safe_payload = args_json if (args_json and args_json.strip().startswith('{')) else json.dumps({"raw_args": str(args_json)})
-                hooks.emit_background('system_error', source=f"Worker:{ext_name}:{callback_name}", error_type=type(e).__name__, message=str(e), traceback=err_trace, payload=safe_payload, workspace_id=target_ws)
+                hooks.emit_system_error(source=f"Worker:{ext_name}:{callback_name}", error_type=type(e).__name__, message=str(e), traceback=err_trace, payload=safe_payload, workspace_id=target_ws)
             except Exception: pass
     else:
         step_error = f"Callback {ext_name}:{callback_name} not found."
@@ -764,114 +784,116 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
         "status": "failed" if step_error else "completed",
         "message": step_error or step_msg or "Step complete."
     })
-    # --- STEP CHAINING LOGIC (ADR 0037 & Parallel DAG Fan-Out/Fan-In) ---
-    next_job_id = None
-    if dag_root_id and dag_step_id:
-        to_dispatch = []
-        should_fire_complete = False
-        complete_hook = None
-        job_cat = 'system_background'
-        with _dag_lock:
-            coord = _dag_coordinators.get(dag_root_id)
-            if coord:
-                coord["in_flight"].discard(dag_step_id)
-                coord.get("in_flight_jobs", {}).pop(dag_step_id, None)
-                coord["history"].append({
-                    "ext_name": ext_name,
-                    "job_id": job_id,
-                    "status": "failed" if step_error else "completed",
-                    "message": step_error or step_msg or "Step complete."
-                })
-                history = list(coord["history"])
-                job_cat = coord.get("job_category", "system_background")
-                if step_error:
-                    coord["failed"] = True
-                    coord["error_message"] = step_error
-                    coord["pending"].clear()
-                elif coord.get("failed"):
-                    coord["pending"].clear()
-                else:
-                    coord["completed"].add(dag_step_id)
-                    if step_artifact and 'state_deltas' in step_artifact:
-                        _merge_state_deltas(coord["chain_state"], step_artifact['state_deltas'])
-
-                    for k, v in kwargs.items():
-                        if k not in ('job_id', 'workspace_id', 'root_job_id', 'chain_history', 'chain_state'):
-                            coord["kwargs"][k] = v
-
-                    newly_ready = [
-                        pid for pid in list(coord["pending"])
-                        if coord["deps_map"].get(pid, set()).issubset(coord["completed"])
-                    ]
-                    for pid in newly_ready:
-                        coord["pending"].remove(pid)
-                        coord["in_flight"].add(pid)
-                        step_def = coord["step_map"][pid]
-                        jid = f"{step_def['ext_name'][:3].lower()}_{uuid.uuid4().hex[:8]}"
-                        coord.setdefault("in_flight_jobs", {})[pid] = jid
-                        step_kw = dict(coord["kwargs"])
-                        step_kw["_dag_root_id"] = dag_root_id
-                        step_kw["_dag_step_id"] = pid
-                        step_kw["root_job_id"] = dag_root_id
-                        step_kw["chain_history"] = list(coord["history"])
-                        step_kw["chain_state"] = dict(coord["chain_state"])
-                        to_dispatch.append((jid, step_def, step_kw))
-                if to_dispatch:
-                    next_job_id = to_dispatch[0][0]
-                elif coord["in_flight"]:
-                    # Sibling branch is still running; hand baton to the active sibling job ID
-                    active_sibling_ids = list(coord.get("in_flight_jobs", {}).values())
-                    next_job_id = active_sibling_ids[0] if active_sibling_ids else dag_root_id
-                else:
-                    if not coord["failed"] and coord.get("on_complete_hook"):
-                        should_fire_complete = True
-                        complete_hook = coord["on_complete_hook"]
-                    _dag_coordinators.pop(dag_root_id, None)
-
-        for jid, step_def, step_kw in to_dispatch:
-            validate_worker_kwargs(step_def['ext_name'], step_def['worker_name'], step_kw, allow_extra=True)
-            next_args_json = json.dumps(step_kw)
-            submit_immediate_job(jid, step_def['ext_name'], step_def['worker_name'], next_args_json, workspace_id=target_ws, job_category=job_cat)
-            hooks.emit_background('job_baton_passed', workspace_id=target_ws, root_job_id=dag_root_id, previous_job_id=job_id, next_job_id=jid, ext_name=step_def['ext_name'])
-        if should_fire_complete and complete_hook:
-            hooks.emit_background(complete_hook, workspace_id=target_ws)
-            reclaim_process_memory()
-
-    elif chain_data and chain_data.get('steps') and not step_error:
-        next_step = chain_data['steps'][0]
-        remaining_steps = chain_data['steps'][1:]
-
-        next_chain = {
-            "steps": remaining_steps,
-            "on_complete_hook": chain_data.get('on_complete_hook')
-        }
-        # Generic State Reducer: Accumulates and merges pipeline states automatically
-        if step_artifact and 'state_deltas' in step_artifact:
-            _merge_state_deltas(chain_state, step_artifact['state_deltas'])
-
-        next_kwargs = {k: v for k, v in kwargs.items() if k not in ('job_id', 'workspace_id', 'root_job_id', 'chain_history', 'chain_state')}
-        next_kwargs['_chain'] = next_chain
-        next_kwargs['root_job_id'] = root_job_id
-        next_kwargs['chain_history'] = history
-        next_kwargs['chain_state'] = chain_state
-        validate_worker_kwargs(next_step['ext_name'], next_step['worker_name'], next_kwargs, allow_extra=True)
-        next_args_json = json.dumps(next_kwargs)
-        prefix = next_step['ext_name'][:3].lower()
-        next_job_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
-
-        # Inherit job category from parent
-        try:
-            curr_row = get_connection("workers", workspace_id=target_ws).execute("SELECT job_category FROM immediate_jobs WHERE id=?", (job_id,)).fetchone()
-            job_cat = curr_row['job_category'] if curr_row and 'job_category' in curr_row.keys() else 'system_background'
-        except Exception:
+    # The next steps and the completion hook run for whoever started the chain: they keep the job's origin.
+    with execution_frame(workspace_id=target_ws, transport="WORKER", job_id=job_id, origin=job_origin, baggage=job_baggage):
+        # --- STEP CHAINING LOGIC (ADR 0037 & Parallel DAG Fan-Out/Fan-In) ---
+        next_job_id = None
+        if dag_root_id and dag_step_id:
+            to_dispatch = []
+            should_fire_complete = False
+            complete_hook = None
             job_cat = 'system_background'
+            with _dag_lock:
+                coord = _dag_coordinators.get(dag_root_id)
+                if coord:
+                    coord["in_flight"].discard(dag_step_id)
+                    coord.get("in_flight_jobs", {}).pop(dag_step_id, None)
+                    coord["history"].append({
+                        "ext_name": ext_name,
+                        "job_id": job_id,
+                        "status": "failed" if step_error else "completed",
+                        "message": step_error or step_msg or "Step complete."
+                    })
+                    history = list(coord["history"])
+                    job_cat = coord.get("job_category", "system_background")
+                    if step_error:
+                        coord["failed"] = True
+                        coord["error_message"] = step_error
+                        coord["pending"].clear()
+                    elif coord.get("failed"):
+                        coord["pending"].clear()
+                    else:
+                        coord["completed"].add(dag_step_id)
+                        if step_artifact and 'state_deltas' in step_artifact:
+                            _merge_state_deltas(coord["chain_state"], step_artifact['state_deltas'])
 
-        submit_immediate_job(next_job_id, next_step['ext_name'], next_step['worker_name'], next_args_json, workspace_id=target_ws, job_category=job_cat)
+                        for k, v in kwargs.items():
+                            if k not in ('job_id', 'workspace_id', 'root_job_id', 'chain_history', 'chain_state'):
+                                coord["kwargs"][k] = v
 
-        hooks.emit_background('job_baton_passed', workspace_id=target_ws, root_job_id=root_job_id, previous_job_id=job_id, next_job_id=next_job_id, ext_name=next_step['ext_name'])
-    elif chain_data and chain_data.get('on_complete_hook') and not step_error:
-        hooks.emit_background(chain_data['on_complete_hook'], workspace_id=target_ws)
-        reclaim_process_memory()
+                        newly_ready = [
+                            pid for pid in list(coord["pending"])
+                            if coord["deps_map"].get(pid, set()).issubset(coord["completed"])
+                        ]
+                        for pid in newly_ready:
+                            coord["pending"].remove(pid)
+                            coord["in_flight"].add(pid)
+                            step_def = coord["step_map"][pid]
+                            jid = f"{step_def['ext_name'][:3].lower()}_{uuid.uuid4().hex[:8]}"
+                            coord.setdefault("in_flight_jobs", {})[pid] = jid
+                            step_kw = dict(coord["kwargs"])
+                            step_kw["_dag_root_id"] = dag_root_id
+                            step_kw["_dag_step_id"] = pid
+                            step_kw["root_job_id"] = dag_root_id
+                            step_kw["chain_history"] = list(coord["history"])
+                            step_kw["chain_state"] = dict(coord["chain_state"])
+                            to_dispatch.append((jid, step_def, step_kw))
+                    if to_dispatch:
+                        next_job_id = to_dispatch[0][0]
+                    elif coord["in_flight"]:
+                        # Sibling branch is still running; hand baton to the active sibling job ID
+                        active_sibling_ids = list(coord.get("in_flight_jobs", {}).values())
+                        next_job_id = active_sibling_ids[0] if active_sibling_ids else dag_root_id
+                    else:
+                        if not coord["failed"] and coord.get("on_complete_hook"):
+                            should_fire_complete = True
+                            complete_hook = coord["on_complete_hook"]
+                        _dag_coordinators.pop(dag_root_id, None)
+
+            for jid, step_def, step_kw in to_dispatch:
+                validate_worker_kwargs(step_def['ext_name'], step_def['worker_name'], step_kw, allow_extra=True)
+                next_args_json = json.dumps(step_kw)
+                submit_immediate_job(jid, step_def['ext_name'], step_def['worker_name'], next_args_json, workspace_id=target_ws, job_category=job_cat)
+                hooks.emit_background('job_baton_passed', workspace_id=target_ws, root_job_id=dag_root_id, previous_job_id=job_id, next_job_id=jid, ext_name=step_def['ext_name'])
+            if should_fire_complete and complete_hook:
+                hooks.emit_background(complete_hook, workspace_id=target_ws)
+                reclaim_process_memory()
+
+        elif chain_data and chain_data.get('steps') and not step_error:
+            next_step = chain_data['steps'][0]
+            remaining_steps = chain_data['steps'][1:]
+
+            next_chain = {
+                "steps": remaining_steps,
+                "on_complete_hook": chain_data.get('on_complete_hook')
+            }
+            # Generic State Reducer: Accumulates and merges pipeline states automatically
+            if step_artifact and 'state_deltas' in step_artifact:
+                _merge_state_deltas(chain_state, step_artifact['state_deltas'])
+
+            next_kwargs = {k: v for k, v in kwargs.items() if k not in ('job_id', 'workspace_id', 'root_job_id', 'chain_history', 'chain_state')}
+            next_kwargs['_chain'] = next_chain
+            next_kwargs['root_job_id'] = root_job_id
+            next_kwargs['chain_history'] = history
+            next_kwargs['chain_state'] = chain_state
+            validate_worker_kwargs(next_step['ext_name'], next_step['worker_name'], next_kwargs, allow_extra=True)
+            next_args_json = json.dumps(next_kwargs)
+            prefix = next_step['ext_name'][:3].lower()
+            next_job_id = f"{prefix}_{uuid.uuid4().hex[:8]}"
+
+            # Inherit job category from parent
+            try:
+                curr_row = get_connection("workers", workspace_id=target_ws).execute("SELECT job_category FROM immediate_jobs WHERE id=?", (job_id,)).fetchone()
+                job_cat = curr_row['job_category'] if curr_row and 'job_category' in curr_row.keys() else 'system_background'
+            except Exception:
+                job_cat = 'system_background'
+
+            submit_immediate_job(next_job_id, next_step['ext_name'], next_step['worker_name'], next_args_json, workspace_id=target_ws, job_category=job_cat)
+
+            hooks.emit_background('job_baton_passed', workspace_id=target_ws, root_job_id=root_job_id, previous_job_id=job_id, next_job_id=next_job_id, ext_name=next_step['ext_name'])
+        elif chain_data and chain_data.get('on_complete_hook') and not step_error:
+            hooks.emit_background(chain_data['on_complete_hook'], workspace_id=target_ws)
+            reclaim_process_memory()
     # Final completion/failure evaluation for current step
     conn = get_connection("workers", workspace_id=target_ws)
     current = conn.execute("SELECT status, artifact_json, status_message FROM immediate_jobs WHERE id=?", (job_id,)).fetchone()
@@ -922,7 +944,9 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
             target_ws = kwargs.pop("_workspace_id")
     except Exception:
         kwargs = {}
-    job_origin = kwargs.pop("_origin", None) if isinstance(kwargs, dict) else None
+    if isinstance(kwargs, dict):
+        kwargs.pop("_origin", None)
+    job_origin = SCHEDULED_ORIGIN  # whoever scheduled it, and whatever an older row stored
     job_baggage = kwargs.pop("_baggage", None) if isinstance(kwargs, dict) else None
     if not is_extension_enabled(ext_name, target_ws):
         print(f"⚠️ [Worker] Extension '{ext_name}' is disabled in workspace '{target_ws}'. Dropping recurring job '{job_id}'.")
@@ -944,7 +968,7 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
             print(f"❌ [Worker] Job {job_id} failed on workspace context [{target_ws}]: {e}")
             try:
                 safe_payload = args_json if (args_json and args_json.strip().startswith('{')) else json.dumps({"raw_args": str(args_json)})
-                hooks.emit_background('system_error', source=f"Cron:{ext_name}:{callback_name}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=safe_payload, workspace_id=target_ws)
+                hooks.emit_system_error(source=f"Cron:{ext_name}:{callback_name}", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=safe_payload, workspace_id=target_ws)
             except Exception: pass
     else:
         print(f"⚠️ [Worker] Callback '{ext_name}:{callback_name}' not found for job {job_id}. Suspending job.")
@@ -1011,11 +1035,11 @@ def _metronome_loop():
                     try:
                         if "malformed" in str(e).lower() or "corrupt" in str(e).lower():
                             evict_cached_connection(ws_id, "workers")
-                        hooks.emit_background('system_error', source="Metronome:InnerLoop", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps({"workspace": ws_id}), workspace_id=ws_id)
+                        hooks.emit_system_error(source="Metronome:InnerLoop", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps({"workspace": ws_id}), workspace_id=ws_id)
                     except Exception: pass
         except Exception as e:
             try:
-                hooks.emit_background('system_error', source="Metronome:OuterLoop", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps({}), workspace_id="default")
+                hooks.emit_system_error(source="Metronome:OuterLoop", error_type=type(e).__name__, message=str(e), traceback=traceback.format_exc(), payload=json.dumps({}), workspace_id="default")
             except Exception: pass
 
         with _metronome_wakeup:

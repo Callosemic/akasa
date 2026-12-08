@@ -173,7 +173,8 @@ class TestExecutionFrameBaggageAndWorkers(unittest.TestCase):
         )
         conn.commit()
         _execute_job("sched_bag_1", "baggage_ext", "sched_task", 0, 0, args_json, "default")
-        self.assertEqual(seen_sched, [("agent", {"run_id": "r-9"})])
+        # Deferred work keeps the baggage but holds no one's authority: it runs as 'scheduled'.
+        self.assertEqual(seen_sched, [("scheduled", {"run_id": "r-9"})])
 
 
 class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase):
@@ -230,10 +231,11 @@ class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase):
         self.assertEqual((unauth["del_status"], unauth["mov_status"], unauth["blk_status"]), (403, 403, 403))
         self.assertIsNone(get_current_origin(), "Public frame must exit cleanly on teardown_request")
 
-        # 2. Authenticated request to the same public route is NOT downgraded to 'public'
+        # 2. Authenticated request to the same public route is NOT downgraded to 'public': it is the person's ('ui').
+        # (Until 12-08 it ran with no origin at all; Carbon's review of the whole change found it.)
         token = get_boot_token()
         auth = client.post("/share/view", headers={"Host": "localhost", "X-Test-Token": token}).get_json()
-        self.assertIsNone(auth["origin"])
+        self.assertEqual(auth["origin"], "ui")
         self.assertEqual(auth["save_status"], "accepted")
         self.assertEqual((auth["del_status"], auth["blk_status"]), (202, 202))
         sync_vfs_barrier("default")

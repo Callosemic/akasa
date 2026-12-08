@@ -3,12 +3,10 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-
-from cryptography.fernet import Fernet
 
 import akasa
 import akasa.utils as akasa_utils
+from akasa.context import execution_frame
 from akasa.extension import AkasaExtension, get_registered_capabilities
 from akasa.settings import SettingsManager, get_registered_settings_schemas
 from akasa.utils import get_daemon_host_config_path, save_json_config
@@ -40,12 +38,19 @@ class TestSettingsIsSet(unittest.TestCase):
         (self.control_dir / "config.json").write_text(
             json.dumps({"workspace_root": self.root_path.as_posix()}), encoding="utf-8"
         )
-        self.key_patch = patch("akasa.auth.get_master_key", return_value=Fernet.generate_key())
-        self.key_patch.start()
+        self.orig_key_env = os.environ.get("AKASA_MASTER_KEY_PATH")
+        os.environ["AKASA_MASTER_KEY_PATH"] = (self.root_path / "home" / ".akasa" / "master_key.txt").as_posix()
         self.settings = SettingsManager("demo_ext", "default", schema=DEMO_SCHEMA)
+        # Saving settings needs a person or the host's upkeep (Origins and Authority); these tests act as a person.
+        frame = execution_frame(workspace_id="default", origin="cli")
+        frame.__enter__()
+        self.addCleanup(frame.__exit__, None, None, None)
 
     def tearDown(self):
-        self.key_patch.stop()
+        if self.orig_key_env is None:
+            os.environ.pop("AKASA_MASTER_KEY_PATH", None)
+        else:
+            os.environ["AKASA_MASTER_KEY_PATH"] = self.orig_key_env
         akasa.reset_state(cwd=self.orig_cwd, control_dir=self.orig_env_ctrl or ".akasa")
         try:
             self.temp_dir.cleanup()
