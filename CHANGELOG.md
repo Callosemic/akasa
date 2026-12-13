@@ -2,6 +2,23 @@
 
 <!-- version list -->
 
+## v0.15.0 (2026-12-13)
+
+### Features
+
+- **vfs**: Write tickets and write outcomes: a write that didn't land says so
+  ([#94](https://github.com/Callosemic/akasa/pull/94),
+  [`9a25e8a`](https://github.com/Callosemic/akasa/commit/9a25e8aa643e083e876007ffd69970030b9af711))
+
+### Breaking Changes
+
+- **vfs**: Save_json_config returns a ticket and raises VFSWriteRefused or VFSWriteHeld where it
+  returned None, and raises ValueError for a path that names no file; SettingsManager.set and
+  .update raise VFSWriteNotLanded (VFSWriteError included) when a write didn't land; routes answer a
+  held write 202 and a refused one with the refuser's code; execute_vfs_save_physical is now the
+  private _commit_save; the 202 bodies of the VFS entry points carry "ticket" or "tickets".
+
+
 ## v0.14.0 (2026-12-08)
 
 ### Features
