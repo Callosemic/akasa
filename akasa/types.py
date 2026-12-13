@@ -12,6 +12,13 @@ WorkspaceID: TypeAlias = str
 FilePath: TypeAlias = str
 TenantPath: TypeAlias = str
 
+class VFSWriteFailure(TypedDict):
+    """One failed queued write, as VFSWriteError.failures lists it. A failure recorded under another workspace
+    carries only its ticket: workspace_id and filepath are None and error says so."""
+    ticket: int
+    workspace_id: Optional[WorkspaceID]
+    filepath: Optional[FilePath]
+    error: str
 class FileMutationPayload(TypedDict):
     """Payload emitted by VFS mutation events."""
     filepath: FilePath

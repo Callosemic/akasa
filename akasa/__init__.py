@@ -17,6 +17,12 @@ import akasa.db as _akasa_db
 from akasa.db import close_thread_connections
 import akasa.vfs as _akasa_vfs
 from akasa.vfs import register_protected_vfs_targets, set_protected_write_handler, execute_confirmed_protected_write, is_protected_vfs_target
+from akasa.vfs_tickets import (  # a write that did not land: failed at the barrier, refused, or held
+    VFSWriteError,
+    VFSWriteHeld,
+    VFSWriteNotLanded,
+    VFSWriteRefused,
+)
 import akasa.state as _akasa_state
 from akasa.state import register_core_module
 import akasa.workers as _akasa_workers

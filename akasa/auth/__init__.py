@@ -27,6 +27,7 @@ from akasa.state import (
     resolve_global_key_path as _resolve_global_key_path,
 )
 from akasa.vfs import sync_vfs_barrier
+from akasa.vfs_tickets import VFSWriteNotLanded
 
 auth_bp = Blueprint('auth', __name__)
 _PREVIOUS_KEY_NAME = "master_key.previous.txt"
@@ -190,7 +191,8 @@ def rotate_master_key(new_key=None) -> dict:
 
     Every vault is read from disk and re-encrypted in memory first; if any can't be read or any value can't be
     decrypted with a known key, nothing is written. Then each key a vault may still need (the current one, and any
-    an unfinished rotation kept) stays on disk until every vault is written and read back under the new key.
+    an unfinished rotation kept) stays on disk until every vault's write is confirmed by its ticket (a vault that
+    already held the rotated data needs no write; a refused or held write keeps the previous key).
     With no key given, a new one is generated.
     """
     require_human_origin("rotate the master encryption key")
@@ -252,13 +254,11 @@ def rotate_master_key(new_key=None) -> dict:
         atomic_write_bytes(key_path.as_posix(), new_key_bytes, mode=0o600)
         stranded = []
         for ws_id, secrets_path, rotated in planned:
-            save_json_config(secrets_path.as_posix(), rotated, workspace_id=ws_id)
             try:
-                sync_vfs_barrier(ws_id)
-            except (TimeoutError, RuntimeError):
-                pass  # the read-back below decides
-            if not _vault_matches(secrets_path, rotated):
-                stranded.append(ws_id)
+                ticket = save_json_config(secrets_path.as_posix(), rotated, workspace_id=ws_id)
+                sync_vfs_barrier(ws_id, seqs=[ticket])  # no ticket: the vault already holds the rotated data
+            except (VFSWriteNotLanded, TimeoutError, RuntimeError):
+                stranded.append(ws_id)  # failed, refused, held, or not known to have landed: keep the previous key
         if stranded:
             raise MasterKeyRotationError(
                 f"Rotation stopped: the vault of workspace(s) {sorted(stranded)} was not written. The previous key is "
@@ -267,14 +267,6 @@ def rotate_master_key(new_key=None) -> dict:
         for kept in _previous_key_files():
             kept.unlink(missing_ok=True)
         return {"rotated": True, "fingerprint": describe_master_key()["fingerprint"], "workspaces": len(planned)}
-
-
-def _vault_matches(secrets_path: Path, expected: dict) -> bool:
-    """True when the vault on disk is exactly what rotation wrote (the vfs queue reports no write failures)."""
-    try:
-        return json.loads(secrets_path.read_text(encoding="utf-8")) == expected
-    except (OSError, ValueError):
-        return False
 
 
 security_bp = None

@@ -15,12 +15,15 @@ KERNEL_RING_MAP = {
     "uri": 0,
     "context": 0,
     "merge": 0,
+    "vfs_tickets": 0,
+    "vfs_ancestors": 0,
     "templates": 0,
     "origins": 0,
     "events": 1,
     "hooks": 1,
     "db": 2,
     "vfs": 2,
+    "vfs_guard": 2,
     "state": 2,
     "utils": 2,
     "process": 3,
@@ -29,6 +32,7 @@ KERNEL_RING_MAP = {
     "auth": 4,
     "settings": 4,
     "extension": 4,
+    "http_answers": 4,
     "security": 4,
 }
 

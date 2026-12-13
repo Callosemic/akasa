@@ -4,10 +4,9 @@ import uuid
 import json
 import time
 import inspect
-import traceback
 import functools
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional, Dict, Any, List, TypedDict, Callable
+from typing import TYPE_CHECKING, Optional, Dict, Any, Iterable, List, TypedDict, Callable
 from flask import Blueprint, Response, request, jsonify, has_request_context
 if TYPE_CHECKING:
     from akasa.types import WorkspaceID, FilePath, VFSStorageEngine, WorkspacePathsDict
@@ -54,6 +53,7 @@ from akasa.workers import (
     register_callback,
 )
 from akasa.workers.scratch import write_scratch_file
+from akasa.http_answers import WRITE_FAILURES, write_failure_answer
 # Public settings/store symbols re-exported here for akasa's published extension API.
 from akasa.settings import (
     MASKED_SECRET_SENTINEL,
@@ -686,9 +686,9 @@ class ExtensionContext:
                     normalized_files.append(str(AkasaURI(raw_target)))
         return list(dict.fromkeys(normalized_files))
 
-    def sync_vfs_barrier(self, timeout=5.0):
-        """Halts the current thread until all VFS writes queued prior to this call are physically flushed."""
-        _vfs_sync_barrier(self.workspace_id, timeout=timeout)
+    def sync_vfs_barrier(self, timeout: float = 5.0, seqs: Optional[Iterable[Optional[int]]] = None) -> None:
+        """Waits until VFS writes queued before this call are flushed; with `seqs` (tickets), raises VFSWriteError on failure."""
+        _vfs_sync_barrier(self.workspace_id, timeout=timeout, seqs=seqs)
     def emit(self, event_name, *args, **kwargs):
         """Emits a synchronous event, automatically injecting the tenant's workspace ID if not explicitly specified."""
         kwargs.setdefault('workspace_id', self.workspace_id)
@@ -751,8 +751,7 @@ class AkasaExtension:
                 repo = ctx.payload.get('repo') or ctx.payload.get('_repo')
                 ctx.settings.update(ctx.payload or {}, repo=repo)
             except Exception as e:
-                print(f"Settings Save Error: {traceback.format_exc()}")
-                return {"status": "error", "error": f"Internal save error: {str(e)}"}, 500
+                return write_failure_answer(e)
             # Emit a strictly scoped event for this specific extension
             results = ctx.emit(f'{self.name}_settings_updated')
 
@@ -971,8 +970,9 @@ class AkasaExtension:
                         result = f(ctx, *args, **kwargs)
                     except MissingOriginError:
                         raise  # a bug to fix, not a refusal to report (raised only under test mode)
-                    except AuthorityRefusal as exc:
-                        return jsonify({"status": "error", "error": f"403 Forbidden: {exc}"}), 403
+                    except WRITE_FAILURES as exc:  # held 202, refused 4xx (403 by default), failed 500
+                        body, status = write_failure_answer(exc)
+                        return jsonify(body), status
                     return _marshal_http_return(result)
             # Use getattr to safely bypass the auth gate for core OS engines
             if not getattr(self, 'core', False):

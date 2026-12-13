@@ -1,7 +1,8 @@
-from pathlib import Path
+from pathlib import Path, PurePath
 import inspect
 import json
 import os
+import re
 import threading
 import typing
 from akasa.context import (
@@ -27,6 +28,7 @@ from akasa.vfs import (
     set_vfs_artifact_path_resolver,
     set_vfs_write_authorizer,
 )
+from akasa.vfs_tickets import VFSWriteHeld, VFSWriteRefused
 _HEAL_LOCAL = threading.local()
 # The files behind configuration (Layer 2) and the secret vault (Layer 3): these names, directly inside a control
 # directory (the daemon's or a workspace's), compared case-folded. Hosts register their own names.
@@ -261,22 +263,46 @@ def load_json_config(filepath, default_fallback=None):
     return clone_json_value(parsed)
 
 
-def save_json_config(filepath, data, workspace_id=None):
-    """Stages a JSON configuration write onto the VFS pipeline and updates the parsed object cache atomically."""
-    norm_key = Path(filepath).as_posix()
+def save_json_config(filepath, data, workspace_id=None) -> typing.Optional[int]:
+    """Stages a JSON configuration write onto the VFS pipeline and updates the parsed object cache. Returns the write's
+    ticket (pass it to sync_vfs_barrier(seqs=[...]) to learn whether it landed), or None when nothing needed writing
+    (the file already holds this data, or the host's protected-write handler saved it). Raises VFSWriteRefused when
+    the write was refused and VFSWriteHeld when it was held (both VFSWriteNotLanded): nothing is written or cached.
+    Raises ValueError for a path that names no file ('', ' ', '.', '..', a root or drive root, one ending in '..').
+    It never trims the path itself (spaces are part of a name)."""
+    norm_key = Path(filepath).as_posix() if filepath else ""
+    named = str(filepath or "").strip()  # only to tell whether the path names a file
+    if PurePath(named.replace("\\", "/")).name in ("", ".", "..") or re.fullmatch(r"[A-Za-z]:[\\/]*", named):
+        raise ValueError("save_json_config needs a path to a file")
     require_config_write_permission(norm_key)  # raised here for every caller; the vfs save checks direct writes too
     content = json.dumps(data, indent=2)
 
-    execute_vfs_save(
+    body = execute_vfs_save(
         workspace_id or "default",
         norm_key,
         content,
         data={"is_absolute_artifact": True, "ignore_ledger": True},
     )
 
-    rev_token, _ = read_cached_physical_text(norm_key)
-    if rev_token is not None:
+    code = None
+    if isinstance(body, tuple):  # (body, status): a refusal or a held write from the protected-write path
+        body, code = body[0], body[1] if len(body) > 1 else None
+        code = int(code) if isinstance(code, int) and not isinstance(code, bool) else None  # a bool is not a code
+    status = body.get("status") if isinstance(body, dict) else None
+    if code is None and isinstance(body, dict) and isinstance(body.get("status_code"), int) \
+            and not isinstance(body.get("status_code"), bool):  # a bool is not a code
+        code = body["status_code"]  # execute_vfs_save keeps a refusal's code in the body
+    if status == "error" or (isinstance(code, int) and code >= 400):
+        raise VFSWriteRefused(body if isinstance(body, dict) else {"status": "error", "result": body}, status_code=code)
+    if status != "accepted":
+        raise VFSWriteHeld(body if isinstance(body, dict) else {"status": status, "result": body})
+    ticket = body.get("ticket")
+    rev_token, text = read_cached_physical_text(norm_key)
+    # Cached only when the read returns this content: as this write's own pending revision (-ticket), or as the disk
+    # when nothing needed writing. A write the worker already failed, or a newer one, leaves nothing cached.
+    if rev_token is not None and text == content and (rev_token == -ticket if ticket else True):
         _JSON_CONFIG_CACHE.put(norm_key, data, revision=rev_token)
+    return ticket
 
 
 def get_workspace_physics(workspace_id=None):

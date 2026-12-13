@@ -16,6 +16,7 @@ from akasa.state import (
     save_json_config,
 )
 from akasa.vfs import sync_vfs_barrier as _vfs_sync_barrier
+from akasa.vfs_tickets import VFSWriteNotLanded
 
 _REGISTERED_SETTINGS_SCHEMAS = {}
 MASKED_SECRET_SENTINEL = "••••••••"
@@ -172,7 +173,7 @@ class SettingsManager:
                     data[self.ext_name].setdefault(repo, {})[key] = value
                 else:
                     data[self.ext_name][key] = value
-                save_json_config(filepath, data, self.workspace_id)
+                ticket = save_json_config(filepath, data, self.workspace_id)
         else:
             filepath = self._resolve_filepath(scope)
             data = load_json_config(filepath, {})
@@ -186,9 +187,11 @@ class SettingsManager:
                     data.setdefault(repo, {}).setdefault(self.ext_name, {})[key] = value
             else:
                 data.setdefault(self.ext_name, {})[key] = value
-            save_json_config(filepath, data, self.workspace_id)
-        hooks.emit('config_mutated', workspace_id=self.workspace_id)
-        self._sync_vfs_barrier()
+            ticket = save_json_config(filepath, data, self.workspace_id)
+        try:
+            self._sync_vfs_barrier(seqs=[ticket])
+        finally:  # announced once the write landed or failed, so listeners read what is on disk
+            hooks.emit('config_mutated', workspace_id=self.workspace_id)
 
     def get_all(self, repo=None, mask_secrets=False):
         result = {}
@@ -253,14 +256,38 @@ class SettingsManager:
                         target.setdefault(self.ext_name, {})[k] = val
                     dirty.add(scope)
 
-            for dirty_scope in dirty:
-                save_json_config(scope_paths[dirty_scope], buffers[dirty_scope], self.workspace_id)
-        if dirty:
-            self._sync_vfs_barrier()
-            hooks.emit('config_mutated', workspace_id=self.workspace_id)
+            # Each scope is its own file: a scope that raises (refused, held or any other error) stops the rest, and the ones before it stay queued.
+            tickets, not_landed = [], None
+            for s in sorted(dirty):
+                try:
+                    tickets.append(save_json_config(scope_paths[s], buffers[s], self.workspace_id))
+                except Exception as exc:  # refused, held, or any other error: the scopes before it are still checked
+                    not_landed = exc
+                    break
+        # Any scope saved (with or without a ticket: None can't tell unchanged from saved by the host's handler) is
+        # checked at the barrier and announced. The error that stopped the loop (refused, held or other) is raised after
+        # that, with a failure of the scopes before it as its cause (else its own), so a held write's answer still
+        # reaches the caller.
+        barrier_error = None
+        if tickets:  # every scope saved before the loop stopped (or all of them) put an entry here, None included
+            try:
+                self._sync_vfs_barrier(seqs=tickets)
+            except Exception as exc:
+                if not_landed is None:
+                    raise
+                barrier_error = exc
+                not_landed.earlier_writes = "failed" if isinstance(exc, VFSWriteNotLanded) else "unknown"  # for the HTTP answer
+            finally:  # announced once the writes landed or failed, so listeners read what is on disk
+                hooks.emit('config_mutated', workspace_id=self.workspace_id)
+        if not_landed is not None:
+            if barrier_error is not None:
+                raise not_landed from barrier_error
+            raise not_landed  # keeps its own cause
 
-    def _sync_vfs_barrier(self, timeout=5.0):
-        _vfs_sync_barrier(self.workspace_id, timeout=timeout)
+    def _sync_vfs_barrier(self, timeout=5.0, seqs=None):
+        """Waits for this manager's writes; raises VFSWriteError if one failed (save_json_config already raised for a
+        refused or held one)."""
+        _vfs_sync_barrier(self.workspace_id, timeout=timeout, seqs=seqs)
 
 
 def _holds_secret(field) -> bool:

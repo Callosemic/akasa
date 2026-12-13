@@ -17,8 +17,11 @@ from flask import Flask
 import akasa.auth as akasa_auth
 import akasa.context as akasa_context
 import akasa.extension as akasa_extension
+import akasa.http_answers as akasa_http_answers
+import akasa.settings as akasa_settings
 import akasa.state as akasa_state
 import akasa.vfs as akasa_vfs
+import akasa.vfs_tickets as akasa_vfs_tickets
 from akasa.auth import decrypt_secret
 from akasa.context import (
     ExecutionFrame,
@@ -394,6 +397,210 @@ class TestMasterKeyReviewFixes(AuthoritySandbox):
         with execution_frame(workspace_id=self.workspace_id, origin="ui"):
             stored = json.loads(self._secrets().read_text())["authority_probe"]["secret_value"]
             self.assertEqual(decrypt_secret(stored), "alpha-secret")
+
+    def test_rotation_keeps_the_previous_key_when_a_vault_write_is_refused(self):
+        """Fails on the first write-tickets round (pc48 x4, x5): a refused vault write queues nothing and returns no
+        ticket; the barrier ignores a missing ticket, so rotation deletes the previous key under a vault it never
+        rewrote. (Round 2: the refusal now raises from save_json_config; rotation no longer reads vaults back.)"""
+        old = self._start_key()
+        self._store(old, "alpha-secret")
+        real = akasa_state.execute_vfs_save
+
+        def _refuse_secrets(workspace_id, filepath, *args, **kwargs):
+            if str(filepath).endswith("secrets.json"):
+                return {"status": "error", "message": "refused"}
+            return real(workspace_id, filepath, *args, **kwargs)
+
+        with patch.object(akasa_state, "execute_vfs_save", side_effect=_refuse_secrets):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                with self.assertRaises(akasa_auth.MasterKeyRotationError):
+                    akasa_auth.rotate_master_key()
+        self.assertIn("home/.akasa/master_key.previous.txt", self.key_files(), "The previous key must survive.")
+        with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+            stored = json.loads(self._secrets().read_text())["authority_probe"]["secret_value"]
+            self.assertEqual(decrypt_secret(stored), "alpha-secret")
+
+    def test_a_failed_settings_write_raises_instead_of_reporting_success(self):
+        """Fails on the first fix round (pc48 x7, x8): SettingsManager waits at the barrier without its tickets, so a
+        settings write that failed on disk is reported as saved."""
+        schema = [{"id": "colour", "type": "string"}]
+        real = akasa_vfs.atomic_write_text
+
+        def _fail_json(path, *args, **kwargs):
+            if str(path).endswith(".json"):
+                raise OSError("disk full")
+            return real(path, *args, **kwargs)
+
+        with patch.object(akasa_vfs, "atomic_write_text", side_effect=_fail_json):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                with self.assertRaises(akasa_vfs.VFSWriteError):
+                    SettingsManager("probe", self.workspace_id, schema=schema).set("colour", "red")
+                with self.assertRaises(akasa_vfs.VFSWriteError):
+                    SettingsManager("probe", self.workspace_id, schema=schema).update({"colour": "blue"})
+
+    def test_settings_announce_a_change_after_the_barrier_even_when_it_fails(self):
+        """Fails on the second fix round (pc48 x10 to x12): set() announces config_mutated before its write is checked,
+        while the failed write is still served, and a failed update() never announces, so caches keep stale values."""
+        schema = [{"id": "colour", "type": "string"}]
+        seen = []
+        hooks.on('config_mutated')(lambda **kw: seen.append(akasa_vfs._VFS_PENDING_WRITES.copy()))
+        real = akasa_vfs.atomic_write_text
+
+        def _fail_json(path, *args, **kwargs):
+            if str(path).endswith(".json"):
+                raise OSError("disk full")
+            return real(path, *args, **kwargs)
+
+        with patch.object(akasa_vfs, "atomic_write_text", side_effect=_fail_json):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                for write in (lambda m: m.set("colour", "red"), lambda m: m.update({"colour": "blue"})):
+                    with self.assertRaises(akasa_vfs.VFSWriteError):
+                        write(SettingsManager("probe", self.workspace_id, schema=schema))
+        self.assertEqual(len(seen), 2, "each failed write still announces a change, so caches re-read the disk")
+        self.assertTrue(all(not pending for pending in seen), "announced after the failed write stopped being served")
+
+    def test_a_refused_write_inside_a_route_is_403_and_a_held_one_202(self):
+        """Fails on the second fix round: save_json_config now raises for a refused or held write, and the route
+        wrapper only answers an authority refusal, so these escaped as 500."""
+        ext = AkasaExtension("authority_probe", __name__, core=True)
+
+        @ext.route("refused", methods=["POST"], audience="machine")
+        def _refused(ctx):
+            raise akasa_vfs_tickets.VFSWriteRefused({"status": "error", "message": "read-only"})
+
+        @ext.route("held", methods=["POST"], audience="machine")
+        def _held(ctx):
+            raise akasa_vfs_tickets.VFSWriteHeld({"status": "pending_confirmation", "change_id": "c9"})
+
+        app = Flask(__name__)
+        app.testing = True
+        app.register_blueprint(ext.bp)
+        with execution_frame(workspace_id=self.workspace_id, origin="mcp"):
+            response = app.test_client().post(f"/api/{self.workspace_id}/authority_probe/refused")
+            self.assertEqual(response.status_code, 403)
+            response = app.test_client().post(f"/api/{self.workspace_id}/authority_probe/held")
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.get_json()["change_id"], "c9")
+
+    def test_an_update_refused_part_way_still_checks_the_scopes_it_wrote(self):
+        """Fails on the third fix round (pc48 x13 to x15): when a later scope is refused, update() announces and
+        raises without waiting at the barrier for the scopes it already queued, so a failed earlier write goes
+        unreported. (Changed in round 4b: the refusal is raised, with the earlier failure as its cause, so a held
+        write's answer isn't lost; the 'nothing queued' case moved to the next test.)"""
+        schema = [{"id": "a", "type": "string", "scope": "daemon"}, {"id": "b", "type": "string", "scope": "workspace"}]
+        real_save = akasa_settings.save_json_config
+        real_write = akasa_vfs.atomic_write_text
+        seen = []
+
+        @hooks.on('config_mutated')
+        def _seen_partial_update(**kw):  # named: the registry keeps one handler per name
+            seen.append(True)
+
+        def _refuse_workspace(path, *args, **kwargs):
+            if str(path).endswith("workspace.settings.json"):
+                raise akasa_vfs_tickets.VFSWriteRefused({"status": "error", "message": "read-only"})
+            return real_save(path, *args, **kwargs)
+
+        def _fail_host(path, *args, **kwargs):
+            if str(path).endswith("host.json"):
+                raise OSError("disk full")
+            return real_write(path, *args, **kwargs)
+
+        with patch.object(akasa_settings, "save_json_config", side_effect=_refuse_workspace), \
+                patch.object(akasa_vfs, "atomic_write_text", side_effect=_fail_host):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                manager = SettingsManager("probe", self.workspace_id, schema=schema)
+                with self.assertRaises(akasa_vfs_tickets.VFSWriteRefused) as caught:
+                    manager.update({"a": "1", "b": "2"})
+        self.assertIsInstance(caught.exception.__cause__, akasa_vfs.VFSWriteError, "the earlier write was checked")
+        self.assertEqual(len(seen), 1, "the queued scope is announced once, after its write was checked")
+
+    def test_an_update_refused_part_way_keeps_both_problems_and_announces_what_was_saved(self):
+        """Fails on fix round 4 (fresh-agent checks): a failed earlier scope hid a held later one (the route answered
+        500 and the change id was lost), and an earlier scope with no ticket was not announced, though no ticket can
+        mean the host's handler saved it. (Replaces round 4's 'nothing to announce' case: None can't tell unchanged
+        from handler-saved, so announcing on both is the safe side.)"""
+        schema = [{"id": "a", "type": "string", "scope": "daemon"}, {"id": "b", "type": "string", "scope": "workspace"}]
+        real_write = akasa_vfs.atomic_write_text
+        seen = []
+
+        @hooks.on('config_mutated')
+        def _seen_kept_problems(**kw):  # named: the registry keeps one handler per name
+            seen.append(True)
+
+        def _hold_workspace(path, *args, **kwargs):
+            if str(path).endswith("workspace.settings.json"):
+                raise akasa_vfs_tickets.VFSWriteHeld({"status": "pending_confirmation", "change_id": "c7"})
+            return real_save(path, *args, **kwargs)
+
+        def _handler_saves_host(path, *args, **kwargs):
+            if str(path).endswith("host.json"):
+                return None  # the host's handler saw it through: no ticket
+            return _hold_workspace(path, *args, **kwargs)
+
+        def _fail_host(path, *args, **kwargs):
+            if str(path).endswith("host.json"):
+                raise OSError("disk full")
+            return real_write(path, *args, **kwargs)
+
+        real_save = akasa_settings.save_json_config
+        with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+            manager = SettingsManager("probe", self.workspace_id, schema=schema)
+            with patch.object(akasa_settings, "save_json_config", side_effect=_hold_workspace), \
+                    patch.object(akasa_vfs, "atomic_write_text", side_effect=_fail_host):
+                with self.assertRaises(akasa_vfs_tickets.VFSWriteHeld) as caught:
+                    manager.update({"a": "1", "b": "2"})
+            self.assertEqual(caught.exception.body["change_id"], "c7")
+            self.assertIsInstance(caught.exception.__cause__, akasa_vfs.VFSWriteError)
+            self.assertEqual(caught.exception.earlier_writes, "failed")
+            self.assertIn("also", akasa_http_answers.write_failure_answer(caught.exception)[0])
+            seen.clear()
+            with patch.object(akasa_settings, "save_json_config", side_effect=_handler_saves_host):
+                with self.assertRaises(akasa_vfs_tickets.VFSWriteHeld):
+                    manager.update({"a": "9", "b": "3"})
+        self.assertEqual(len(seen), 1, "a scope saved without a ticket is announced")
+
+    def test_an_update_stopped_by_any_error_still_checks_what_it_saved(self):
+        """Fails on fix round 4 (pc48 x17): only a refused or held write stopped the scope loop cleanly; any other error
+        (a value json can't serialise) skipped the barrier and the announcement for the scopes already queued."""
+        schema = [{"id": "a", "type": "string", "scope": "daemon"}, {"id": "b", "type": "string", "scope": "workspace"}]
+        real_save = akasa_settings.save_json_config
+        seen = []
+
+        @hooks.on('config_mutated')
+        def _seen_any_error(**kw):  # named: the registry keeps one handler per name
+            seen.append(True)
+
+        def _break_workspace(path, *args, **kwargs):
+            if str(path).endswith("workspace.settings.json"):
+                raise TypeError("Object of type set is not JSON serializable")
+            return real_save(path, *args, **kwargs)
+
+        with patch.object(akasa_settings, "save_json_config", side_effect=_break_workspace):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                with self.assertRaises(TypeError):
+                    SettingsManager("probe", self.workspace_id, schema=schema).update({"a": "1", "b": "2"})
+        self.assertEqual(len(seen), 1, "the scope saved before the error is announced")
+
+    def test_an_update_stopped_by_an_error_keeps_its_cause(self):
+        """Fails on fix round 5 (fresh-agent checks): raising the stopping error 'from' no barrier error erased its own
+        cause, so the server log lost the root of an internal error."""
+        schema = [{"id": "a", "type": "string", "scope": "daemon"}, {"id": "b", "type": "string", "scope": "workspace"}]
+        real_save = akasa_settings.save_json_config
+
+        def _break_workspace(path, *args, **kwargs):
+            if str(path).endswith("workspace.settings.json"):
+                try:
+                    raise OSError("root cause: disk detail")
+                except OSError as root:
+                    raise RuntimeError("save failed") from root
+            return real_save(path, *args, **kwargs)
+
+        with patch.object(akasa_settings, "save_json_config", side_effect=_break_workspace):
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                with self.assertRaises(RuntimeError) as caught:
+                    SettingsManager("probe", self.workspace_id, schema=schema).update({"a": "1", "b": "2"})
+        self.assertIsInstance(caught.exception.__cause__, OSError)
 
     def test_rotating_after_an_interrupted_rotation_loses_no_key(self):
         """Neon high: with a previous key left by a crash and a vault still under it, the next rotation overwrites
