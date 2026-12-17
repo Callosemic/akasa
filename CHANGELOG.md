@@ -2,6 +2,30 @@
 
 <!-- version list -->
 
+## v0.15.2 (2026-12-17)
+
+### Bug Fixes
+
+- **vfs**: Machines can't read what git keeps ([#145](https://github.com/Callosemic/akasa/pull/145),
+  [`c9873f8`](https://github.com/Callosemic/akasa/commit/c9873f83a9fc56cd58366a805d2252457f86f7dd))
+
+### Documentation
+
+- **akasa_documentation**: Document VFS read gate, read_git permission, and READ_GATE_MANDATE
+  ([#145](https://github.com/Callosemic/akasa/pull/145),
+  [`1e33a64`](https://github.com/Callosemic/akasa/commit/1e33a64ed6e06cf46d491db12eb42d0e92741daa))
+
+### Refactoring
+
+- **vfs**: Split the in-memory view of file contents into vfs_view
+  ([`6d850e8`](https://github.com/Callosemic/akasa/commit/6d850e8af383e41c9a3bd82ef3416de65df8cfd7))
+
+### Testing
+
+- **fitness**: Lower akasa/akasa/vfs.py ceiling to 935
+  ([`962207f`](https://github.com/Callosemic/akasa/commit/962207f5cacd746f38ee251f71ff299686c00004))
+
+
 ## v0.15.1 (2026-12-16)
 
 ### Bug Fixes
