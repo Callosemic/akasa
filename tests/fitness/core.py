@@ -24,6 +24,7 @@ KERNEL_RING_MAP = {
     "db": 2,
     "vfs": 2,
     "vfs_guard": 2,
+    "vfs_view": 2,
     "state": 2,
     "utils": 2,
     "process": 3,

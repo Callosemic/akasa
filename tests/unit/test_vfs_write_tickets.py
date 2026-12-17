@@ -21,6 +21,7 @@ import akasa.http_answers as akasa_http_answers
 import akasa.settings as akasa_settings
 import akasa.state as akasa_state
 import akasa.vfs as akasa_vfs
+import akasa.vfs_view as akasa_vfs_view
 import akasa.vfs_ancestors as akasa_vfs_ancestors
 import akasa.vfs_tickets as akasa_vfs_tickets
 from akasa.extension import ExtensionContext
@@ -622,14 +623,14 @@ class TestTicketsReviewRound3(_Sandbox):
             with self.assertRaises(TypeError, msg=repr(bad)):
                 sync_vfs_barrier("default", seqs=bad)
         with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
-            sync_vfs_barrier("default", seqs=[akasa_vfs._VFS_PENDING_SEQ + 1000])
+            sync_vfs_barrier("default", seqs=[akasa_vfs_view.last_ticket() + 1000])
         self.assertIn("never issued", caught.exception.failures[0]["error"])
 
     def test_a_failure_recorded_without_a_workspace_belongs_to_default(self):
         """Fails: a failure recorded under '' (an entry point called with no workspace) is redacted from the default
         workspace's own barrier."""
         akasa_vfs_tickets.record_failed_write(akasa_vfs._stage_pending_write(None, None), "", "vfs://alpha/x.txt", "boom")
-        ticket = akasa_vfs._VFS_PENDING_SEQ
+        ticket = akasa_vfs_view.last_ticket()
         with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
             sync_vfs_barrier("default", seqs=[ticket])
         self.assertEqual(caught.exception.failures[0]["filepath"], "vfs://alpha/x.txt")
@@ -1028,7 +1029,7 @@ class TestTicketsReviewRound5(_Sandbox):
                 late.append(akasa_vfs._stage_pending_write(None, None))  # issued just as the barrier starts to wait
             return real_put(item, *args, **kwargs)
 
-        future = akasa_vfs._VFS_PENDING_SEQ + 1
+        future = akasa_vfs_view.last_ticket() + 1
         with patch.object(queue, "put", side_effect=_put_and_issue):
             with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
                 sync_vfs_barrier("default", seqs=[future])

@@ -207,15 +207,12 @@ akasa/
 │   ├── utils.py                    # Ring 2: Unified compatibility facade re-exporting Ring 0 (context) and Ring 2 (state)
 │   ├── vfs.py                      # Ring 2: Virtual File System, volume router, and async write queue (re-exports vfs_guard's names)
 │   │   ├── def set_vfs_artifact_path_resolver(resolver_fn) # DI Interface: Ring 2 state module binds resolve_system_artifact_path so vfs.py has zero upward dependencies.
-│   │   ├── def has_pending_vfs_write(resolved_path) # Returns True if resolved_path currently has an un-flushed write in _VFS_PENDING_WRITES.
-│   │   ├── def read_cached_physical_text(resolved_path, bypass_read_cache) # Unified Ring 2 Read-Your-Writes primitive: Inspects _VFS_PENDING_WRITES first (returning (-seq, content)), then _VFS_READ_CACHE (verifying s...
 │   │   ├── def drain_write_queue(timeout) # Blocks until every queued VFS write has reached disk; on failure, logs and returns (test-harness use).
 │   │   ├── def reset()             # [stale?] Drains the async write queue, then purges the VFS read cache, pending write overlay, and ancestor ring buffer for isolated test harnesses.
 │   │   ├── def compute_vfs_sha256(text) # [stale?] Computes deterministic SHA-256 hash of file content for causal receipts.
 │   │   ├── def record_vfs_ancestor(workspace_id, filepath_or_resolved, text, text_hash) # [stale?] Records file revision in the in-memory ancestor ring buffer.
 │   │   ├── def lookup_vfs_ancestor(workspace_id, filepath_or_resolved, base_hash, fallback_base_content) # [stale?] Retrieves historical file content from ancestor cache by hash.
-│   │   ├── def get_vfs_cache_stats() # Returns public telemetry statistics for the VFS read cache and write queue.
-│   │   ├── def evict_vfs_cache(resolved_path, preserve_ancestors) # [stale?] Purges a path and its children from VFS read and ancestor caches.
+│   │   ├── def get_vfs_cache_stats() # [stale?] Returns public telemetry statistics for the VFS read cache and write queue.
 │   │   ├── class DefaultVFSDriver  # Standard filesystem VFS driver mapping logical paths to physical volume targets.
 │   │   ├── def set_mount_authorizer(authorizer_fn) # DI Interface: Host OS registers its peer-to-peer mount authorization policy.
 │   │   ├── class InterWorkspaceVFSDriver # Zero-copy Inter-Workspace VFS Driver (ws://<source_workspace_id>/<domain>/<relative_path>).
@@ -254,6 +251,14 @@ akasa/
 │   │   ├── def ticket_list(tickets) # [stale?] `tickets` as a list; refuses a bare ticket, which is the usual mistake.
 │   │   ├── def failed_writes(tickets, workspace_id, issued_upto) # The recorded failures among `tickets`, each once, in the order given.
 │   │   └── def reset(dropped_upto) # Forgets every recorded failure (kernel reset).
+│   ├── vfs_view.py                 # New Ring 2 module: the VFS's in-memory view of file contents, moved unchanged from akasa/vfs.py, plus last_ticket, view_counts, reset_view a...
+│   │   ├── def set_ancestor_recorder(recorder) # Sets how a cached read keeps its text as a merge base; akasa.vfs registers record_vfs_ancestor("default", ...).
+│   │   ├── def has_pending_vfs_write(resolved_path) # Returns True if resolved_path currently has an un-flushed write in _VFS_PENDING_WRITES.
+│   │   ├── def read_cached_physical_text(resolved_path, bypass_read_cache) # Unified Ring 2 Read-Your-Writes primitive: Inspects _VFS_PENDING_WRITES first (returning (-seq, content)), then _VFS_READ_CACHE (verifying s...
+│   │   ├── def evict_vfs_cache(resolved_path, preserve_ancestors) # [stale?] Purges a path and its children from VFS read and ancestor caches.
+│   │   ├── def last_ticket()       # The newest ticket issued so far (a barrier waits for writes up to it).
+│   │   ├── def view_counts()       # (files in the read cache, its size in MB, files with a pending write), for telemetry.
+│   │   └── def reset_view()        # Purges the read cache and the pending overlay; returns the last ticket issued before the purge.
 │   └── workers/                    # Metronome worker engine and job ledger
 │       ├── __init__.py             # Metronome worker engine, task scheduler, and job ledger
 │       │   ├── class ChainStepSchema(TypedDict) # Specification schema for an execution step in a worker chain.
@@ -388,6 +393,8 @@ akasa/
         │   └── class TestThreeWayMerge(unittest.TestCase) # three_way_merge_text(base, disk, incoming) merges two edits of one base, or reports a conflict and loses nothing.
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd
         │   └── class TestVfsResetDrain(unittest.TestCase) # reset_state() drains queued VFS writes first, so they land under the cwd they were queued for.
+        ├── test_vfs_view.py        # The split changes no behaviour: merge-base keys (absolute and relative), the recorder, and what akasa.vfs re-exports and shares.
+        │   └── class TestVfsViewSplit(unittest.TestCase) # The view answers as akasa.vfs did: same merge-base keys, same names reachable from akasa.vfs.
         ├── test_vfs_write_tickets.py # Tests for write tickets (#94): failed saves, deletes, moves and bulk operations are reported by their tickets and no longer served; a barrie...
         │   ├── class TestTicketsReportFailedWrites(_Sandbox) # [comment required]
         │   ├── class TestTicketsReviewRound(_Sandbox) # [stale?] Fixes from the blind reviews of the write-tickets change (pc48 x4 to x6).
@@ -396,7 +403,7 @@ akasa/
         │   ├── class TestTicketsReviewRound4(_Sandbox) # Fixes from the fourth blind round (pc48 x13 to x15).
         │   ├── class TestTicketsReviewRound4b(_Sandbox) # Fixes found by the fresh-agent checks of fix round 4 (Fable and Opus, before the patch went out).
         │   ├── class TestTicketsReviewRound4c(_Sandbox) # Fixes from the second fresh-agent checks of fix round 4 (both said ready; these are their low findings).
-        │   ├── class TestTicketsReviewRound5(_Sandbox) # Fixes from the fifth blind round (pc48 x16 to x18).
+        │   ├── class TestTicketsReviewRound5(_Sandbox) # [stale?] Fixes from the fifth blind round (pc48 x16 to x18).
         │   ├── class TestTicketsReviewRound5b(_Sandbox) # Fixes from the fresh-agent checks of fix round 5 (Fable and Opus).
         │   └── class TestTicketsReviewRound6(_Sandbox) # Small fixes from blind round 6 (x19 to x21), done at once.
         ├── test_worker_contracts.py # Unit tests for signature-driven worker validation, DAG chains, and envelope isolation
