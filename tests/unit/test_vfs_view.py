@@ -1,4 +1,4 @@
-"""akasa.vfs_view: the VFS's in-memory view of file contents, split from akasa.vfs (0.15.2).
+"""akasa.vfs_view: the VFS's in-memory view of file contents, split from akasa.vfs.
 
 The split changes no behaviour. A cached read keeps its text as a merge base under the key akasa.vfs's
 record_vfs_ancestor("default", ...) gives, because akasa.vfs registers that function as the view's recorder.
