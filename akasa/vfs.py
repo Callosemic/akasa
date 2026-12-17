@@ -32,10 +32,10 @@ from akasa.vfs_view import (  # re-exported: hosts and tests use these names fro
     read_cached_physical_text,
 )
 from akasa.vfs_guard import (  # re-exported: hosts and tests use these names from akasa.vfs
-    authorize_vfs_write,
+    authorize_vfs_read, authorize_vfs_write,
     _CONFIRMED_PROTECTED_WRITE,
     _PROTECTED_VFS_TARGETS,
-    _authorize_write,
+    _authorize_read, _authorize_write,
     _is_s8_protected_target,
     _protected_hit,
     _route_protected_mutation,
@@ -841,14 +841,14 @@ class VFSTransaction:
     def three_way_merge(self, base_text: str, disk_text: str, incoming_text: str) -> Tuple[bool, str]:
         return three_way_merge_text(base_text, disk_text, incoming_text)
     def read_with_revision(self, filepath, is_absolute_artifact=False) -> Tuple[Optional[int], Optional[str]]:
-        """Safely resolves and reads `(revision_token, content)` with Read-Your-Writes consistency."""
+        """Resolves and reads `(revision_token, content)`, Read-Your-Writes, after the read gate (#145), cached or not."""
         if not is_absolute_artifact and filepath and "://" not in str(filepath):
             raise ValueError(f"Non-canonical URI rejected by VFS read (missing scheme:// prefix): '{filepath}'")
+        resolved = _authorize_read(_resolve_physical_path(filepath, self.workspace_id, is_absolute_artifact))
         if self._in_transaction and self._buffer:
             for idx, (buf_fp, buf_content, buf_data) in enumerate(reversed(self._buffer), start=1):
                 if buf_fp == filepath:
                     return (None, None) if buf_data.get("action") == "delete" else (-(1_000_000 + idx), buf_content)
-        resolved = _resolve_physical_path(filepath, self.workspace_id, is_absolute_artifact)
         return read_cached_physical_text(resolved) if resolved else (None, None)
 
     def read(self, filepath, is_absolute_artifact=False):

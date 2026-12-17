@@ -28,6 +28,7 @@ from akasa.vfs import (
     set_vfs_artifact_path_resolver,
     set_vfs_write_authorizer,
 )
+from akasa.vfs_guard import set_vfs_read_authorizer
 from akasa.vfs_tickets import VFSWriteHeld, VFSWriteRefused
 _HEAL_LOCAL = threading.local()
 # The files behind configuration (Layer 2) and the secret vault (Layer 3): these names, directly inside a control
@@ -99,13 +100,13 @@ def _canonical_parts(path: str) -> typing.List[str]:
 
 def _is_git_configuration(folded: str) -> bool:
     """A path git reads settings (and so commands) from: anything under or named .git (a folder, or a file pointing
-    git at another folder), and the user's git config (~/.gitconfig, ~/.config/git/, $XDG_CONFIG_HOME/git/; a relative
+    git at another folder), git's credential store (.git-credentials, wherever it is), and the user's git config (~/.gitconfig, ~/.config/git/, $XDG_CONFIG_HOME/git/; a relative
     $XDG_CONFIG_HOME counts under any folder, since git resolves it against the folder it runs in) (#142). Every segment is compared by the entry it opens (_canonical_name), and the GIT~N
     short names count as .git."""
     parts = _canonical_parts(folded)
     if any(name == ".git" or (name.startswith("git~") and name[4:].isdigit()) for name in parts):
         return True
-    if parts and parts[-1] == ".gitconfig":
+    if parts and parts[-1] in (".gitconfig", ".git-credentials"):  # git's plaintext credential store (#145, Fable)
         return True
     if any(parts[i] == ".config" and parts[i + 1] == "git" for i in range(len(parts) - 1)):
         return True
@@ -157,6 +158,23 @@ def require_config_write_permission(*filepaths) -> None:
         needed = config_write_permission_for(filepath)
         if needed:
             require_origin_permission(needed, f"write {Path(str(filepath)).name}")
+
+
+def config_read_permission_for(filepath) -> typing.Optional[str]:
+    """The permission a read of filepath needs: 'read_git' for a path git keeps its settings, history and hooks in
+    (_is_git_configuration: anything under or named .git, git's credential store and the user's git config), else
+    None (#145). A link is judged by the file it points at."""
+    if not filepath:
+        return None
+    return "read_git" if _is_git_configuration(_folded(filepath)) else None
+
+
+def require_config_read_permission(*filepaths) -> None:
+    """Raises PermissionError when the active origin may not read one of these files."""
+    for filepath in filepaths:
+        needed = config_read_permission_for(filepath)
+        if needed:
+            require_origin_permission(needed, f"read {Path(str(filepath)).name}")
 
 
 _JSON_CONFIG_CACHE = BoundedCache("json_config", max_entries=256)
@@ -573,3 +591,4 @@ hooks.set_hook_authorizer(_authorize_hook_callback)
 set_db_physics_resolvers(get_workspace_physics, get_all_workspace_ids)
 set_vfs_artifact_path_resolver(resolve_system_artifact_path)
 set_vfs_write_authorizer(require_config_write_permission)
+set_vfs_read_authorizer(require_config_read_permission)

@@ -13,8 +13,8 @@ MACHINE_ORIGINS: typing.FrozenSet[str] = frozenset({"mcp", "routine", "agent", "
 
 # What each class may do: the one table every authority check reads. Machines may only call routes declared for them.
 ORIGIN_PERMISSIONS: typing.Dict[str, typing.FrozenSet[str]] = {
-    "human": frozenset({"call_human_only", "write_configuration", "write_secret", "approve"}),
-    "system": frozenset({"write_configuration"}),
+    "human": frozenset({"call_human_only", "write_configuration", "write_secret", "approve", "read_git"}),
+    "system": frozenset({"write_configuration", "read_git"}),
     "machine": frozenset(),
 }
 

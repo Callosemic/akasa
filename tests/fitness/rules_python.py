@@ -414,6 +414,42 @@ def check_pytest_discovery_mandate(repo_root: Path = PROJECT_ROOT, report: bool 
     return violations
 
 
+# READ_GATE_MANDATE (#145): every VFS read passes the read gate in VFSTransaction.read_with_revision. Reading through
+# the view directly skips it, so only these (class, function) pairs may: state's loaders read the control directory's
+# own JSON.
+READ_THROUGH_VIEW_ALLOWED = {
+    "vfs.py": {("VFSTransaction", "read_with_revision")},
+    "state.py": {(None, "load_json_config"), (None, "save_json_config"), (None, "get_workspace_physics"),
+                 (None, "get_all_workspace_ids")},
+}
+
+
+def _check_read_gate(tree, filepath) -> None:
+    """READ_GATE_MANDATE: flags a kernel reference to read_cached_physical_text (a call, an alias at any level, an
+    attribute; by name or by a name it is imported under) anywhere but READ_THROUGH_VIEW_ALLOWED."""
+    allowed = READ_THROUGH_VIEW_ALLOWED.get(Path(filepath).name, set())
+    names = {"read_cached_physical_text"} | {  # and any name it is imported under
+        alias.asname for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)
+        for alias in node.names if alias.name == "read_cached_physical_text" and alias.asname}
+
+    def visit(node, cls, fn):
+        if isinstance(node, ast.ClassDef):
+            cls, fn = node.name, None
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn = node.name
+        if ((isinstance(node, ast.Name) and node.id in names) or (isinstance(node, ast.Attribute) and node.attr in names)) \
+                and (cls, fn) not in allowed:
+            report_violation(
+                "READ_GATE_MANDATE", filepath, node.lineno,
+                f"'{fn or cls or 'module level'}' uses read_cached_physical_text, which skips the VFS read gate (#145). "
+                "Read through VFSTransaction, or add it to READ_THROUGH_VIEW_ALLOWED with its reason."
+            )
+        for child in ast.iter_child_nodes(node):
+            visit(child, cls, fn)
+
+    visit(tree, None, None)
+
+
 def check_python_files():
     """Parses every Python file in the kernel and runs KernelFitnessVisitor over it."""
     print("🔍 Sweeping Akasa Kernel (AST Analysis)...")
@@ -423,6 +459,7 @@ def check_python_files():
                 tree = ast.parse(f.read(), filename=str(filepath))
                 visitor = KernelFitnessVisitor(filepath, filepath.name)
                 visitor.visit(tree)
+                _check_read_gate(tree, filepath)
             except SyntaxError:
                 print(f"⚠️  Skipping {filepath.name} due to SyntaxError.")
 

@@ -167,6 +167,8 @@ akasa/
 │   │   ├── def resolve_global_key_path(control_dir_name) # Returns the global master_key.txt path, isolating test sandboxes from mutating Path.home().
 │   │   ├── def config_write_permission_for(filepath) # The permission a write to filepath needs: 'write_secret', 'write_configuration', or None for any other file.
 │   │   ├── def require_config_write_permission() # Raises PermissionError when the active origin may not write (save, move or delete) one of these files.
+│   │   ├── def config_read_permission_for(filepath) # The permission a read of filepath needs: 'read_git' for a path git keeps its settings, history and hooks in (_is_git_configuration: anything...
+│   │   ├── def require_config_read_permission() # Raises PermissionError when the active origin may not read one of these files.
 │   │   ├── def heal_daemon_config_files(remove_legacy_system_json) # Kernel-level daemon config healer: Synchronizes any legacy system.json into workspaces.json and host.json.
 │   │   ├── def get_system_index_path() # Returns the canonical path to the daemon's workspaces.json routing index.
 │   │   ├── def get_daemon_host_config_path() # Returns the canonical path to the daemon's host.json settings file.
@@ -241,6 +243,8 @@ akasa/
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
 │   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
 │   │   ├── def authorize_vfs_write() # The check every VFS save, move, delete and bulk write passes, for a host that writes a file outside the VFS (a multipart upload): raises Per...
+│   │   ├── def set_vfs_read_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the read gate.
+│   │   ├── def authorize_vfs_read() # The read gate every VFS read passes, for a host that reads a file outside the VFS (a binary download): raises PermissionError when the activ...
 │   │   └── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
 │   ├── vfs_tickets.py              # Write tickets: the record of queued VFS writes that failed, and VFSWriteError, which reports them (split out of vfs.py).
 │   │   ├── class VFSWriteNotLanded(Exception) # A write that is not on disk.
@@ -331,7 +335,7 @@ akasa/
     │   └── rules_python.py         # AST visitor rules enforcing Tier 1 substrate purity and guardrails
     │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # AST visitor that checks one kernel module against the Tier 1 substrate rules.
     │       ├── def check_pytest_discovery_mandate(repo_root, report) # Flags code patterns in tests/unit/ that cause pytest to silently skip test files, classes, or methods.
-    │       └── def check_python_files() # Parses Python kernel files, runs fitness visitors, checks pytest discovery rules, and validates CODE_INDEX.
+    │       └── def check_python_files() # [stale?] Parses Python kernel files, runs fitness visitors, checks pytest discovery rules, and validates CODE_INDEX.
     ├── fitness_functions.py        # CLI executable entry point for fitness validation
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
     └── unit/                       # Behavioral unit tests for the Akasa kernel
@@ -363,6 +367,10 @@ akasa/
         │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
         ├── test_event_bus_barrier.py # Tests that the event-bus barrier waits for every background hook queued before it, reports a timeout, and that reset_state() waits for queue...
         │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
+        ├── test_git_dir_reads.py   # #145, written red first: no machine origin, and no frame, reads a git path or the credential store through the VFS; a planted repository lay...
+        │   ├── class TestGitPathsNeedTheReadPermission(AuthoritySandbox) # No machine reads git's files through the VFS; people and the system can; other files read as before.
+        │   ├── class TestWhatCountsAsGits(AuthoritySandbox) # git's credential store counts (Fable, check 1); a folder doesn't become git's by its contents, so a machine can't lock machines out of a rep...
+        │   └── class TestReadGateRule(AuthoritySandbox) # READ_GATE_MANDATE flags a kernel read through the view outside the allowed functions, by name, alias or attribute (Opus, check 1: an aliased...
         ├── test_git_dir_writes.py  # #142: tests for git paths through the configuration gate and every VFS write path.
         │   └── class TestGitPathsAreConfiguration(AuthoritySandbox) # Git paths are configuration: no machine writes them through any VFS path; people and the system can.
         ├── test_kernel_hardening.py # Unit tests for RFC 0048 VFS micro-batching, idempotency, slotted AkasaURI, hook auth caching, and SQLite PRAGMAs

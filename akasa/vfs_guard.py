@@ -1,6 +1,6 @@
 """
-Write guards for the VFS: the host's protected targets, the handler that decides on a mutation touching one, and the
-configuration gate every save, move and delete passes. Split from akasa.vfs, which re-exports these names;
+Guards for the VFS: the host's protected targets, the handler that decides on a mutation touching one, the
+configuration gate every save, move and delete passes, and the read gate every read passes (#145). Split from akasa.vfs, which re-exports these names;
 execute_confirmed_protected_write stays there because it writes through execute_vfs_save.
 """
 import contextvars
@@ -50,6 +50,30 @@ def authorize_vfs_write(*physical_paths) -> None:
     these paths (#142). It is only that gate: the VFS's refusal of writes under the `public` origin and its
     protected-file handling (is_protected_vfs_target) stay the host's to apply."""
     _authorize_write(*physical_paths)
+
+
+_READ_AUTHORIZER: Optional[Callable[..., None]] = None
+
+
+def set_vfs_read_authorizer(authorizer_fn: Optional[Callable[..., None]]) -> None:
+    """DI Interface: Ring 2 state binds the read gate. It is called with the physical path every VFS read resolves to,
+    and raises PermissionError when the active origin may not read it (#145: git's files)."""
+    global _READ_AUTHORIZER
+    _READ_AUTHORIZER = authorizer_fn
+
+
+def _authorize_read(physical_path: Optional[str]) -> Optional[str]:
+    """Passes physical_path through the read gate and returns it, so a reader resolves and checks in one step."""
+    if _READ_AUTHORIZER is not None and physical_path:
+        _READ_AUTHORIZER(physical_path)
+    return physical_path
+
+
+def authorize_vfs_read(*physical_paths) -> None:
+    """The read gate every VFS read passes, for a host that reads a file outside the VFS (a binary download): raises
+    PermissionError when the active origin may not read one of these paths (#145)."""
+    for physical_path in physical_paths:
+        _authorize_read(physical_path)
 
 
 _PROTECTED_WRITE_MESSAGE = "Refusing to modify a host-protected file (registered with register_protected_vfs_targets)."
