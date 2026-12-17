@@ -2,6 +2,15 @@
 
 <!-- version list -->
 
+## v0.15.1 (2026-12-16)
+
+### Bug Fixes
+
+- **vfs**: Machines can't write where git reads commands from
+  ([#142](https://github.com/Callosemic/akasa/pull/142),
+  [`512fb97`](https://github.com/Callosemic/akasa/commit/512fb9744c5bbb91dcf3a137697063ff93d5c403))
+
+
 ## v0.15.0 (2026-12-13)
 
 ### Features
