@@ -82,10 +82,48 @@ def _is_control_dir(folded_dir: str) -> bool:
     return folded_dir in known or (not listed and os.path.basename(folded_dir) == get_control_dir_name().casefold())
 
 
+# Characters HFS+ ignores in names (git's is_hfs_dotgit list): zero-width, direction marks, deprecated format characters.
+_HFS_IGNORED = dict.fromkeys(map(ord, "\u200c\u200d\u200e\u200f\u202a\u202b\u202c\u202d\u202e"
+                                     "\u206a\u206b\u206c\u206d\u206e\u206f\ufeff"))
+
+
+def _canonical_name(segment: str) -> str:
+    """The entry a path segment opens on any filesystem: without the characters HFS+ ignores, an NTFS stream name
+    (`name::$DATA`) or the trailing dots and spaces Windows drops."""
+    return segment.translate(_HFS_IGNORED).split(":", 1)[0].rstrip(". ")
+
+
+def _canonical_parts(path: str) -> typing.List[str]:
+    return [_canonical_name(seg) for seg in PurePath(path).parts if seg not in (os.sep, "/")]
+
+
+def _is_git_configuration(folded: str) -> bool:
+    """A path git reads settings (and so commands) from: anything under or named .git (a folder, or a file pointing
+    git at another folder), and the user's git config (~/.gitconfig, ~/.config/git/, $XDG_CONFIG_HOME/git/; a relative
+    $XDG_CONFIG_HOME counts under any folder, since git resolves it against the folder it runs in) (#142). Every segment is compared by the entry it opens (_canonical_name), and the GIT~N
+    short names count as .git."""
+    parts = _canonical_parts(folded)
+    if any(name == ".git" or (name.startswith("git~") and name[4:].isdigit()) for name in parts):
+        return True
+    if parts and parts[-1] == ".gitconfig":
+        return True
+    if any(parts[i] == ".config" and parts[i + 1] == "git" for i in range(len(parts) - 1)):
+        return True
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg and os.path.isabs(xdg):
+        git_home = _canonical_parts(_folded(os.path.join(xdg, "git")))
+        return parts[:len(git_home)] == git_home
+    if xdg:  # git resolves a relative value against the folder it runs in, so <anywhere>/<xdg>/git counts
+        tail = _canonical_parts(os.path.join(xdg, "git").casefold())
+        return any(parts[i:i + len(tail)] == tail for i in range(len(parts) - len(tail) + 1))
+    return False
+
+
 def config_write_permission_for(filepath) -> typing.Optional[str]:
     """The permission a write to filepath needs: 'write_secret', 'write_configuration', or None for any other file.
     A control directory itself (the daemon's, each workspace's and the one in the home directory), its key files,
-    registered secret files and everything under its auth/ hold secrets."""
+    registered secret files and everything under its auth/ hold secrets. Paths git reads settings from are
+    configuration wherever they are (_is_git_configuration)."""
     if not filepath:
         return None
     folded = _folded(filepath)  # the file a link points at, so a link named note.txt is judged as its target
@@ -102,6 +140,8 @@ def config_write_permission_for(filepath) -> typing.Optional[str]:
         if os.path.basename(here) == "auth" and _is_control_dir(os.path.dirname(here)):
             return "write_secret"
         here = os.path.dirname(here)
+    if _is_git_configuration(folded):
+        return "write_configuration"
     if name in {n.casefold() for n in _SECRET_FILE_NAMES | _REGISTERED_SECRET_FILE_NAMES} or (name.startswith("master_key") and name.endswith(".txt")):
         needed = "write_secret"
     elif name in {n.casefold() for n in _CONFIGURATION_FILE_NAMES}:

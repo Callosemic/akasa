@@ -243,6 +243,7 @@ akasa/
 │   ├── vfs_guard.py                # The write guards (protected targets, the protected-write handler, the configuration gate) move out of vfs.py, as planned in Part 5 of the de...
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
 │   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
+│   │   ├── def authorize_vfs_write() # The check every VFS save, move, delete and bulk write passes, for a host that writes a file outside the VFS (a multipart upload): raises Per...
 │   │   └── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
 │   ├── vfs_tickets.py              # Write tickets: the record of queued VFS writes that failed, and VFSWriteError, which reports them (split out of vfs.py).
 │   │   ├── class VFSWriteNotLanded(Exception) # A write that is not on disk.
@@ -357,6 +358,8 @@ akasa/
         │   └── class TestPublicOriginReadOnlyVfsAndMemoryVfs(unittest.TestCase) # Unauthenticated public routes execute with origin='public' and are blocked from mutating the VFS.
         ├── test_event_bus_barrier.py # Tests that the event-bus barrier waits for every background hook queued before it, reports a timeout, and that reset_state() waits for queue...
         │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
+        ├── test_git_dir_writes.py  # #142: tests for git paths through the configuration gate and every VFS write path.
+        │   └── class TestGitPathsAreConfiguration(AuthoritySandbox) # Git paths are configuration: no machine writes them through any VFS path; people and the system can.
         ├── test_kernel_hardening.py # Unit tests for RFC 0048 VFS micro-batching, idempotency, slotted AkasaURI, hook auth caching, and SQLite PRAGMAs
         │   └── class TestAkasaKernelHardening(unittest.TestCase) # Behavioral unit tests for RFC 0048 Akasa Micro-Kernel hardening, VFS idempotency, and system isolation.
         ├── test_kiemma_isolation.py # 1b failing test for KIEMMA_IMPORT_ISOLATION in akasa's fitness suite (asserts the specific rule name fired).

@@ -18,6 +18,7 @@ import akasa.vfs_ancestors as _ancestors
 import akasa.vfs_tickets as _tickets
 from akasa.vfs_tickets import VFSWriteError
 from akasa.vfs_guard import (  # re-exported: hosts and tests use these names from akasa.vfs
+    authorize_vfs_write,
     _CONFIRMED_PROTECTED_WRITE,
     _PROTECTED_VFS_TARGETS,
     _authorize_write,

@@ -44,6 +44,14 @@ def _authorize_write(*physical_paths) -> None:
         _WRITE_AUTHORIZER(*[p for p in physical_paths if p])
 
 
+def authorize_vfs_write(*physical_paths) -> None:
+    """The configuration and secret gate every VFS save, move, delete and bulk write passes, for a host that writes a
+    file outside the VFS (a multipart upload): raises PermissionError when the active origin may not write one of
+    these paths (#142). It is only that gate: the VFS's refusal of writes under the `public` origin and its
+    protected-file handling (is_protected_vfs_target) stay the host's to apply."""
+    _authorize_write(*physical_paths)
+
+
 _PROTECTED_WRITE_MESSAGE = "Refusing to modify a host-protected file (registered with register_protected_vfs_targets)."
 
 
