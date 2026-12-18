@@ -31,7 +31,7 @@ akasa/
 │   │   │   ├── def encrypt_secret(val) # Encrypts a plaintext string using the active Fernet master key.
 │   │   │   ├── def decrypt_secret(val) # Decrypts a v1: Fernet token string, attempting fallback to previous keys if primary decryption fails.
 │   │   │   ├── class MasterKeyRotationError(RuntimeError) # Rotation refused before writing anything: some stored secret could not be decrypted with any known key.
-│   │   │   ├── def rotate_master_key(new_key) # [stale?] Replaces the master key and re-encrypts all workspace secrets, keeping old keys until verification.
+│   │   │   ├── def rotate_master_key(new_key) # Replaces the master key and re-encrypts all workspace secrets, keeping old keys until verification.
 │   │   │   ├── def get_security_blueprint() # Lazily instantiates and returns the core security AkasaExtension blueprint.
 │   │   │   ├── def get_boot_token() # The token the gate accepts: AKASA_BOOT_TOKEN if set, else the durable session token (created lazily).
 │   │   │   └── def bootstrap()     # Unauthenticated token exchange gate supporting absolute dynamic fallback routing.
@@ -123,8 +123,8 @@ akasa/
 │   │   ├── def get_registered_capabilities() # Returns a shallow copy of the global transport-agnostic capability registry.
 │   │   ├── def is_machine_callable(cap_id, method) # The one answer to 'may a machine call this?' (Layer 1). With no method: whether any method is machine-callable.
 │   │   ├── class DatabaseWrapper   # Lightweight ORM/CRUD wrapper for centralized SQLite access.
-│   │   ├── class ExtensionContext  # [stale?] Pre-scoped context object injected into all SDK routes.
-│   │   └── class AkasaExtension    # [stale?] Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations.
+│   │   ├── class ExtensionContext  # Pre-scoped context object injected into all SDK routes.
+│   │   └── class AkasaExtension    # Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations.
 │   ├── hooks.py                    # Priority event bus (HookRegistry) and authorization engine
 │   │   ├── class HookPayload_MutateWorkspaceConfig(TypedDict) # Payload for mutate_workspace_config hook.
 │   │   ├── class HookPayload_VFSMutated(TypedDict) # Payload for vfs_mutated background telemetry broadcast.
@@ -139,7 +139,7 @@ akasa/
 │   │   ├── class HookPayload_SystemError(TypedDict) # System-wide error telemetry payload for unhandled exceptions.
 │   │   └── class HookRegistry      # The central Event Bus for the Akasa Micro-Kernel; background hooks run with the emitter's origin.
 │   ├── http_answers.py             # New (ring 4): write_failure_answer, the one HTTP answer for a write that didn't land on every route (held 202, refused 403 including an auth...
-│   │   └── def write_failure_answer(exc) # [stale?] The (body, status) to answer a request whose write raised `exc`.
+│   │   └── def write_failure_answer(exc) # Returns the (body, status) for a request write that failed, was held, or was refused.
 │   ├── merge.py                    # The three-way text merge, rewritten as one algorithm that also exists line for line in sutram's JavaScript (issue #18).
 │   │   └── def three_way_merge_text(base_text, disk_text, incoming_text) # Deterministic 3-Way Text Merger (Base -> Disk vs. Base -> Incoming).
 │   ├── origins.py                  # New: the origin vocabulary (classes, permission table, MissingOriginError) moved out of context.py, which re-exports it.
@@ -159,7 +159,7 @@ akasa/
 │   ├── security.py                 # The core security extension: the settings hub shows where the master key lives and its fingerprint, with human-only Copy key (security/key/r...
 │   ├── settings.py                 # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
 │   │   ├── def get_registered_settings_schemas(workspace_id) # Evaluates and returns all registered declarative settings schemas for the target workspace.
-│   │   ├── class SettingsManager   # [stale?] Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes; set and update raise VFSWriteNotLanded when a write didn't land.
+│   │   ├── class SettingsManager   # Multi-scoped settings resolver across daemon, workspace, repo, and secure scopes; set and update raise VFSWriteNotLanded when a write didn't land.
 │   │   └── class StoreManager      # Scoped key-value JSON persistence manager for extension data.
 │   ├── state.py                    # Ring 2: Workspace physics, extension enablement, and causal parsed-object JSON configuration cache
 │   │   ├── def register_secret_file_name() # Names a file the host keeps secrets in, so writing, moving or deleting it in a control directory needs write_secret.
@@ -175,7 +175,7 @@ akasa/
 │   │   ├── def get_json_cache_stats() # Returns telemetry statistics for the internal BoundedCache-backed JSON configuration cache.
 │   │   ├── def get_kernel_memory_telemetry() # Combines VFS read/write cache statistics and JSON config cache statistics with registered BoundedCache stats into a single telemetry dict.
 │   │   ├── def load_json_config(filepath, default_fallback) # Reads and parses a JSON configuration file backed by the VFS Read-Your-Writes cache and BoundedCache.
-│   │   ├── def save_json_config(filepath, data, workspace_id) # [stale?] Stages a JSON configuration write, updates the parsed object cache, and returns the write's ticket (None when nothing needed writing); raises VFSWriteRefused or VFSWriteHeld when it didn't land.
+│   │   ├── def save_json_config(filepath, data, workspace_id) # Stages a JSON configuration write, updates the parsed object cache, and returns the write's ticket (None when nothing needed writing); raises VFSWriteRefused or VFSWriteHeld when it didn't land.
 │   │   ├── def get_workspace_physics(workspace_id) # Resolves the canonical (config_path, workspace_root) 2-tuple for a tenant workspace.
 │   │   ├── def get_physics_for(workspace_id) # Alias for get_workspace_physics(workspace_id).
 │   │   ├── def get_tenant_control_dir(workspace_id) # Returns the control directory path for the specified tenant workspace.
@@ -210,35 +210,35 @@ akasa/
 │   ├── vfs.py                      # Ring 2: Virtual File System, volume router, and async write queue (re-exports vfs_guard's names)
 │   │   ├── def set_vfs_artifact_path_resolver(resolver_fn) # DI Interface: Ring 2 state module binds resolve_system_artifact_path so vfs.py has zero upward dependencies.
 │   │   ├── def drain_write_queue(timeout) # Blocks until every queued VFS write has reached disk; on failure, logs and returns (test-harness use).
-│   │   ├── def reset()             # [stale?] Drains the async write queue, then purges the VFS read cache, pending write overlay, and ancestor ring buffer for isolated test harnesses.
-│   │   ├── def compute_vfs_sha256(text) # [stale?] Computes deterministic SHA-256 hash of file content for causal receipts.
-│   │   ├── def record_vfs_ancestor(workspace_id, filepath_or_resolved, text, text_hash) # [stale?] Records file revision in the in-memory ancestor ring buffer.
-│   │   ├── def lookup_vfs_ancestor(workspace_id, filepath_or_resolved, base_hash, fallback_base_content) # [stale?] Retrieves historical file content from ancestor cache by hash.
-│   │   ├── def get_vfs_cache_stats() # [stale?] Returns public telemetry statistics for the VFS read cache and write queue.
+│   │   ├── def reset()             # Drains the async write queue, then purges the VFS read cache, pending write overlay, and ancestor ring buffer for isolated test harnesses.
+│   │   ├── def compute_vfs_sha256(text) # Computes deterministic SHA-256 hash of file content for causal receipts.
+│   │   ├── def record_vfs_ancestor(workspace_id, filepath_or_resolved, text, text_hash) # Records file revision in the in-memory ancestor ring buffer.
+│   │   ├── def lookup_vfs_ancestor(workspace_id, filepath_or_resolved, base_hash, fallback_base_content) # Retrieves historical file content from ancestor cache by hash.
+│   │   ├── def get_vfs_cache_stats() # Returns public telemetry statistics for the VFS read cache and write queue.
 │   │   ├── class DefaultVFSDriver  # Standard filesystem VFS driver mapping logical paths to physical volume targets.
 │   │   ├── def set_mount_authorizer(authorizer_fn) # DI Interface: Host OS registers its peer-to-peer mount authorization policy.
 │   │   ├── class InterWorkspaceVFSDriver # Zero-copy Inter-Workspace VFS Driver (ws://<source_workspace_id>/<domain>/<relative_path>).
 │   │   ├── def register_driver(scheme, driver_instance, volume) # Registers a custom VFS driver for a URI scheme or volume.
 │   │   ├── def mount_volume(workspace_id, scheme, volume, physical_target) # Binds a logical volume target to a physical directory path.
 │   │   ├── def resolve_physical_path(filepath, workspace_id, is_absolute_artifact) # Public SSOT gateway for resolving a canonical URI to its physical host path.
-│   │   ├── def sync_vfs_barrier(workspace_id, timeout, seqs) # [stale?] Waits until VFS writes queued before the call are flushed; with seqs (write tickets), raises VFSWriteError for any that failed.
+│   │   ├── def sync_vfs_barrier(workspace_id, timeout, seqs) # Waits until VFS writes queued before the call are flushed; with seqs (write tickets), raises VFSWriteError for any that failed.
 │   │   ├── def start_vfs_pipeline(**kwargs) # Starts the background worker thread for asynchronous VFS writes.
 │   │   ├── def stop_vfs_pipeline(**kwargs) # Drains and terminates the background VFS commit worker thread.
 │   │   ├── def is_protected_vfs_target(filepath, workspace_id, is_absolute_artifact) # True when filepath (or, given a workspace, the physical path it resolves to) is a host-protected target or would shadow one.
 │   │   ├── def execute_confirmed_protected_write(workspace_id, filepath, content, data) # Writes or deletes one protected target for the host's human confirmation path; every other guard still applies.
-│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # [stale?] Queues an atomic file move; protected targets are routed to the host handler.
-│   │   ├── def execute_vfs_delete(workspace_id, filepath) # [stale?] Queues an atomic file deletion; protected targets are routed to the host handler.
-│   │   ├── def execute_vfs_bulk(workspace_id, operations) # [stale?] Queues a batch of VFS operations for atomic commit; protected items are routed to the host handler.
-│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # [stale?] Stages and queues an atomic file save; protected targets are routed to the host handler.
-│   │   ├── class VFSTransaction    # [stale?] Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations are never buffered and go to the host handler at once.
+│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # Queues an atomic file move; protected targets are routed to the host handler.
+│   │   ├── def execute_vfs_delete(workspace_id, filepath) # Queues an atomic file deletion; protected targets are routed to the host handler.
+│   │   ├── def execute_vfs_bulk(workspace_id, operations) # Queues a batch of VFS operations for atomic commit; protected items are routed to the host handler.
+│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # Stages and queues an atomic file save; protected targets are routed to the host handler.
+│   │   ├── class VFSTransaction    # Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations are never buffered and go to the host handler at once.
 │   │   └── class MemoryVFSTransaction(VFSTransaction) # Canonical in-memory VFSTransaction backed by a dict (`files`), implementing the full VFS contract without disk I/O.
 │   ├── vfs_ancestors.py            # Merge bases: the recent versions of each file, by physical path and content hash, for three-way merges (split out of vfs.py).
-│   │   ├── def content_sha256(text) # [comment required]
-│   │   ├── def record(resolved, text, text_hash) # [stale?] Keeps `text` as a version of the file at `resolved`; returns its hash.
-│   │   ├── def lookup(resolved, base_hash) # [stale?] The version of the file at `resolved` whose hash is `base_hash`, or None.
-│   │   ├── def relocate(resolved_src, resolved_dest) # [stale?] Moves a file's versions with the file.
-│   │   ├── def forget(resolved)    # [stale?] Drops the versions of `resolved` and of everything under it.
-│   │   └── def reset()             # [comment required]
+│   │   ├── def content_sha256(text) # Computes a SHA-256 hash of the provided text string.
+│   │   ├── def record(resolved, text, text_hash) # Keeps `text` as a version of the file at `resolved`; returns its hash.
+│   │   ├── def lookup(resolved, base_hash) # The version of the file at `resolved` whose hash is `base_hash`, or None.
+│   │   ├── def relocate(resolved_src, resolved_dest) # Moves a file's versions with the file.
+│   │   ├── def forget(resolved)    # Drops the versions of `resolved` and of everything under it.
+│   │   └── def reset()             # Clears all historical file revisions from the ancestor cache.
 │   ├── vfs_guard.py                # The write guards (protected targets, the protected-write handler, the configuration gate) move out of vfs.py, as planned in Part 5 of the de...
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
 │   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
@@ -248,18 +248,18 @@ akasa/
 │   │   └── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
 │   ├── vfs_tickets.py              # Write tickets: the record of queued VFS writes that failed, and VFSWriteError, which reports them (split out of vfs.py).
 │   │   ├── class VFSWriteNotLanded(Exception) # A write that is not on disk.
-│   │   ├── class VFSWriteError(VFSWriteNotLanded, OSError) # [stale?] A queued VFS write whose ticket was passed to sync_vfs_barrier failed.
-│   │   ├── class VFSWriteRefused(VFSWriteNotLanded, PermissionError) # [stale?] A write the VFS (or the host's protected-write handler) refused before queuing it: nothing was written.
-│   │   ├── class VFSWriteHeld(VFSWriteNotLanded) # [stale?] A write the host's protected-write handler held (for a person to confirm, say): nothing is written yet.
-│   │   ├── def record_failed_write(ticket, workspace_id, filepath, error) # [stale?] Remembers that the write holding `ticket` failed.
-│   │   ├── def ticket_list(tickets) # [stale?] `tickets` as a list; refuses a bare ticket, which is the usual mistake.
+│   │   ├── class VFSWriteError(VFSWriteNotLanded, OSError) # A queued VFS write whose ticket was passed to sync_vfs_barrier failed.
+│   │   ├── class VFSWriteRefused(VFSWriteNotLanded, PermissionError) # A write the VFS refused before queuing it, carrying the refusal body and optional status code.
+│   │   ├── class VFSWriteHeld(VFSWriteNotLanded) # A write the VFS handler held for confirmation, carrying the handler's answer body.
+│   │   ├── def record_failed_write(ticket, workspace_id, filepath, error) # Remembers that a queued VFS write identified by its ticket failed.
+│   │   ├── def ticket_list(tickets) # Validates and returns a list of VFS ticket integers (1+) or Nones, raising TypeError on invalid inputs.
 │   │   ├── def failed_writes(tickets, workspace_id, issued_upto) # The recorded failures among `tickets`, each once, in the order given.
 │   │   └── def reset(dropped_upto) # Forgets every recorded failure (kernel reset).
 │   ├── vfs_view.py                 # New Ring 2 module: the VFS's in-memory view of file contents, moved unchanged from akasa/vfs.py, plus last_ticket, view_counts, reset_view a...
 │   │   ├── def set_ancestor_recorder(recorder) # Sets how a cached read keeps its text as a merge base; akasa.vfs registers record_vfs_ancestor("default", ...).
 │   │   ├── def has_pending_vfs_write(resolved_path) # Returns True if resolved_path currently has an un-flushed write in _VFS_PENDING_WRITES.
 │   │   ├── def read_cached_physical_text(resolved_path, bypass_read_cache) # Unified Ring 2 Read-Your-Writes primitive: Inspects _VFS_PENDING_WRITES first (returning (-seq, content)), then _VFS_READ_CACHE (verifying s...
-│   │   ├── def evict_vfs_cache(resolved_path, preserve_ancestors) # [stale?] Purges a path and its children from VFS read and ancestor caches.
+│   │   ├── def evict_vfs_cache(resolved_path, preserve_ancestors) # Purges a path and its children from VFS read caches, optionally preserving ancestor records.
 │   │   ├── def last_ticket()       # The newest ticket issued so far (a barrier waits for writes up to it).
 │   │   ├── def view_counts()       # (files in the read cache, its size in MB, files with a pending write), for telemetry.
 │   │   └── def reset_view()        # Purges the read cache and the pending overlay; returns the last ticket issued before the purge.
@@ -335,7 +335,7 @@ akasa/
     │   └── rules_python.py         # AST visitor rules enforcing Tier 1 substrate purity and guardrails
     │       ├── class KernelFitnessVisitor(ast.NodeVisitor) # AST visitor that checks one kernel module against the Tier 1 substrate rules.
     │       ├── def check_pytest_discovery_mandate(repo_root, report) # Flags code patterns in tests/unit/ that cause pytest to silently skip test files, classes, or methods.
-    │       └── def check_python_files() # [stale?] Parses Python kernel files, runs fitness visitors, checks pytest discovery rules, and validates CODE_INDEX.
+    │       └── def check_python_files() # Parses kernel/test files, runs fitness visitors, checks pytest rules, and validates CODE_INDEX entries.
     ├── fitness_functions.py        # CLI executable entry point for fitness validation
     ├── run_unit_tests.py           # CLI runner for Akasa kernel behavioral unit tests
     └── unit/                       # Behavioral unit tests for the Akasa kernel
@@ -354,7 +354,7 @@ akasa/
         │   ├── class TestLayerOneReviewFixes(AuthoritySandbox) # KEEP
         │   ├── class TestLayerZeroReviewFixes(AuthoritySandbox) # KEEP
         │   ├── class TestConfigurationGateReviewFixes(AuthoritySandbox) # KEEP
-        │   ├── class TestMasterKeyReviewFixes(AuthoritySandbox) # [stale?] KEEP
+        │   ├── class TestMasterKeyReviewFixes(AuthoritySandbox) # KEEP
         │   ├── class TestFixReviewFindings(AuthoritySandbox) # The review of the fixes (Neon high, 12-08).
         │   ├── class TestCumulativeReviewFindings(AuthoritySandbox) # Carbon medium's review of the whole change (12-08).
         │   ├── class TestBlindWholeReviewFindings(AuthoritySandbox) # Carbon medium's blind review of the whole change (12-08).
@@ -404,14 +404,14 @@ akasa/
         ├── test_vfs_view.py        # The split changes no behaviour: merge-base keys (absolute and relative), the recorder, and what akasa.vfs re-exports and shares.
         │   └── class TestVfsViewSplit(unittest.TestCase) # The view answers as akasa.vfs did: same merge-base keys, same names reachable from akasa.vfs.
         ├── test_vfs_write_tickets.py # Tests for write tickets (#94): failed saves, deletes, moves and bulk operations are reported by their tickets and no longer served; a barrie...
-        │   ├── class TestTicketsReportFailedWrites(_Sandbox) # [comment required]
-        │   ├── class TestTicketsReviewRound(_Sandbox) # [stale?] Fixes from the blind reviews of the write-tickets change (pc48 x4 to x6).
-        │   ├── class TestTicketsReviewRound2(_Sandbox) # [stale?] Fixes from the second blind round on the write-tickets change (pc48 x7 to x9).
-        │   ├── class TestTicketsReviewRound3(_Sandbox) # [stale?] Fixes from the third blind round (pc48 x10 to x12).
+        │   ├── class TestTicketsReportFailedWrites(_Sandbox) # KEEP
+        │   ├── class TestTicketsReviewRound(_Sandbox) # Tests verifying fixes from the first blind review of the write-tickets mechanism (pc48 x4 to x6).
+        │   ├── class TestTicketsReviewRound2(_Sandbox) # Tests verifying fixes from the second blind review of the write-tickets mechanism (pc48 x7 to x9).
+        │   ├── class TestTicketsReviewRound3(_Sandbox) # Tests verifying fixes from the third blind review of the write-tickets mechanism (pc48 x10 to x12).
         │   ├── class TestTicketsReviewRound4(_Sandbox) # Fixes from the fourth blind round (pc48 x13 to x15).
         │   ├── class TestTicketsReviewRound4b(_Sandbox) # Fixes found by the fresh-agent checks of fix round 4 (Fable and Opus, before the patch went out).
         │   ├── class TestTicketsReviewRound4c(_Sandbox) # Fixes from the second fresh-agent checks of fix round 4 (both said ready; these are their low findings).
-        │   ├── class TestTicketsReviewRound5(_Sandbox) # [stale?] Fixes from the fifth blind round (pc48 x16 to x18).
+        │   ├── class TestTicketsReviewRound5(_Sandbox) # Tests verifying fixes from the fifth blind review of the write-tickets mechanism (pc48 x16 to x18).
         │   ├── class TestTicketsReviewRound5b(_Sandbox) # Fixes from the fresh-agent checks of fix round 5 (Fable and Opus).
         │   └── class TestTicketsReviewRound6(_Sandbox) # Small fixes from blind round 6 (x19 to x21), done at once.
         ├── test_worker_contracts.py # Unit tests for signature-driven worker validation, DAG chains, and envelope isolation
