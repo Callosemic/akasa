@@ -49,9 +49,15 @@ def register_configuration_files(*names: str) -> None:
     _CONFIGURATION_FILE_NAMES.update(str(n) for n in names if n)
 
 
+def _on_disk(path) -> str:
+    """The path to read the disk at: a file identity's real path (its value may be case folded, naming nothing on a
+    case-sensitive disk), else the path as given."""
+    return str(getattr(path, "real", path))
+
+
 def _folded(path) -> str:
     """A path compared by what it names: links resolved, case folded, in the platform's own separators."""
-    return os.path.normcase(os.path.realpath(str(path))).casefold()
+    return os.path.normcase(os.path.realpath(_on_disk(path))).casefold()
 
 
 def resolve_global_key_path(control_dir_name: str) -> Path:
@@ -131,7 +137,7 @@ def config_write_permission_for(filepath) -> typing.Optional[str]:
     parent, name = os.path.dirname(folded), os.path.basename(folded)
     if _is_control_dir(folded):
         return "write_secret"
-    real = os.path.realpath(str(filepath))
+    real = os.path.realpath(_on_disk(filepath))
     if os.path.isdir(real):  # a directory holding a control directory: moving or deleting it takes the vault along
         prefix = folded.rstrip(os.sep) + os.sep
         if any(d.startswith(prefix) for d in _known_control_dirs()[0]) or os.path.isdir(os.path.join(real, get_control_dir_name())):

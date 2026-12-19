@@ -6,8 +6,8 @@ import queue
 import traceback
 import threading
 from pathlib import Path
-from typing import Optional, Dict, Iterable, List, Tuple, Any, Callable
-from akasa.context import parse_uri, is_subpath, atomic_write_text, get_current_origin, get_current_baggage, execution_frame
+from typing import Optional, Dict, Iterable, List, Tuple, Any
+from akasa.context import is_subpath, atomic_write_text, get_current_origin, get_current_baggage, execution_frame
 from akasa.hooks import hooks
 from akasa.db import get_connection, _get_tenant_control_dir as get_tenant_control_dir, _get_all_workspace_ids as get_all_workspace_ids
 from akasa.uri import AkasaURI
@@ -16,6 +16,14 @@ import akasa.vfs_ancestors as _ancestors
 import akasa.vfs_tickets as _tickets
 from akasa.vfs_tickets import VFSWriteError
 import akasa.vfs_view as _view
+import akasa.vfs_guard as _guard
+import akasa.vfs_identity as _identity
+from akasa.vfs_identity import FileIdentity, UnresolvablePath
+from akasa.vfs_router import (  # re-exported: hosts and tests use these names from akasa.vfs
+    _DRIVERS, _MOUNT_TABLE, DefaultVFSDriver, _resolve_physical_path, file_identity, located, mount_volume, path_identity,
+    frozen_roots, names_a_file, register_driver, resolve_physical_path, set_vfs_artifact_path_resolver, volume_roots, walk_uris,
+    write_identity,
+)
 from akasa.vfs_view import (  # re-exported: hosts and tests use these names from akasa.vfs
     _VFS_PENDING_WRITES,
     _VFS_TOMBSTONE,
@@ -35,6 +43,8 @@ from akasa.vfs_guard import (  # re-exported: hosts and tests use these names fr
     authorize_vfs_read, authorize_vfs_write,
     _CONFIRMED_PROTECTED_WRITE,
     _PROTECTED_VFS_TARGETS,
+    _PROTECTED_WRITE_MESSAGE,
+    VFSBatchRefused,
     _authorize_read, _authorize_write,
     _is_s8_protected_target,
     _protected_hit,
@@ -43,15 +53,6 @@ from akasa.vfs_guard import (  # re-exported: hosts and tests use these names fr
     set_protected_write_handler,
     set_vfs_write_authorizer,
 )
-
-_ARTIFACT_PATH_RESOLVER: Optional[Callable[[str, Optional[str]], str]] = None
-
-
-def set_vfs_artifact_path_resolver(resolver_fn: Callable[[str, Optional[str]], str]) -> None:
-    """DI Interface: Ring 2 state module binds resolve_system_artifact_path so vfs.py has zero upward dependencies."""
-    global _ARTIFACT_PATH_RESOLVER
-    _ARTIFACT_PATH_RESOLVER = resolver_fn
-
 
 def _is_ws(path: Any) -> bool:
     """True when `path` names the read-only ws:// mount, however it is spelled (the URI parser lower-cases the
@@ -73,6 +74,7 @@ def reset() -> None:
     issued = _view.reset_view()
     _tickets.reset(dropped_upto=issued)  # tickets issued before the reset now read as of unknown outcome
     _ancestors.reset()
+    _identity.reset()
 
 
 def compute_vfs_sha256(text: str) -> str:
@@ -115,15 +117,7 @@ def get_vfs_cache_stats() -> dict:
     }
 
 
-class DefaultVFSDriver:
-    def resolve(self, uri_obj, workspace_id, physical_target):
-        target = Path(physical_target).resolve()
-        if uri_obj.path:
-            resolved = target.joinpath(uri_obj.path).resolve()
-            if not is_subpath(resolved, target):
-                return target.as_posix()
-            return resolved.as_posix()
-        return target.as_posix()
+
 _MOUNT_AUTHORIZER = None
 
 def set_mount_authorizer(authorizer_fn):
@@ -161,61 +155,21 @@ class InterWorkspaceVFSDriver:
         return resolved.as_posix() if is_subpath(resolved, data_root) else None
 
 
-_DRIVERS = {
-    'vfs': DefaultVFSDriver(),
-    'ws': InterWorkspaceVFSDriver()
-}
-_MOUNT_TABLE = {}
-
-def register_driver(scheme, driver_instance, volume=None):
-    if volume:
-        _DRIVERS[(scheme, volume)] = driver_instance
-    else:
-        _DRIVERS[scheme] = driver_instance
-
-def mount_volume(workspace_id, scheme, volume, physical_target):
-    if not volume:
-        volume = ""
-    _MOUNT_TABLE[(workspace_id, scheme, volume)] = physical_target
-
-def _resolve_physical_path(filepath, workspace_id, is_absolute_artifact=False):
-    """Centralized SSOT for VFS path resolution via the Volume Router."""
-    if not filepath: return None
-    if is_absolute_artifact and Path(filepath).is_absolute():
-        if _ARTIFACT_PATH_RESOLVER is not None:
-            return _ARTIFACT_PATH_RESOLVER(filepath, workspace_id)
-        return Path(filepath).resolve().as_posix()
-
-    vol, rel = parse_uri(filepath)
-    if vol and "://" not in str(filepath):
-        uri = AkasaURI(f"vfs://{vol}/{rel}")
-    else:
-        uri = AkasaURI(filepath)
-    scheme = uri.scheme or 'vfs'
-    volume = uri.volume or ""
-
-    if scheme == 'ws':
-        ws_driver = _DRIVERS.get('ws')
-        return ws_driver.resolve(uri, workspace_id, None) if ws_driver else None
-
-    mount_key = (workspace_id, scheme, volume)
-    physical_target = _MOUNT_TABLE.get(mount_key)
-    if not physical_target:
-        hooks.emit('vfs_mount_missing', workspace_id=workspace_id, scheme=scheme, volume=volume)
-        physical_target = _MOUNT_TABLE.get(mount_key)
-    if not physical_target:
-        return None
-
-    driver = _DRIVERS.get((scheme, volume)) or _DRIVERS.get(scheme)
-    if not driver:
-        return None
-
-    return driver.resolve(uri, workspace_id, physical_target)
+_DRIVERS['ws'] = InterWorkspaceVFSDriver()  # the read-only ws:// mount (here: it reads the tenant registry)
 
 
-def resolve_physical_path(filepath, workspace_id="default", is_absolute_artifact=False):
-    """Public SSOT gateway for resolving a canonical URI to its physical host path."""
-    return _resolve_physical_path(filepath, workspace_id, is_absolute_artifact=is_absolute_artifact)
+def _check(workspace_id, operations, gate=True) -> List[Dict[str, Any]]:
+    """The one write door's check (akasa.vfs_guard.check_write_batch) over this workspace's volumes."""
+    workspace_id = workspace_id or "default"
+    locate = lambda p, a: write_identity(p, workspace_id, a, lambda *x: _resolve_physical_path(*x))  # noqa: E731 (patchable)
+    with frozen_roots(workspace_id):  # one snapshot of the volume roots for the whole pass
+        return _guard.check_write_batch(workspace_id, operations, locate, _is_ws, gate=gate, roots=lambda: volume_roots(workspace_id),
+                                         changes=lambda: _MOUNT_TABLE.changes_of(workspace_id))
+
+
+def _door(workspace_id, op) -> Dict[str, Any]:
+    """The door for one per-call write, in the rules' order (akasa.vfs_guard.for_one_call)."""
+    return _guard.for_one_call(_check(workspace_id, [op])[0])
 
 
 _VFS_WRITE_QUEUE = queue.Queue()
@@ -331,10 +285,31 @@ class _SkippedWrite(FileNotFoundError):
     failed under its ticket and printed, as before tickets; it is not a system error and does not stop a bulk."""
 
 
+def _recheck(workspace_id: str, op: Dict[str, Any]) -> Optional[str]:
+    """Why a queued op's paths no longer name the files its check saw, or None (akasa.vfs_guard.recheck_write)."""
+    return _guard.recheck_write(op, lambda p, a: write_identity(p, workspace_id, a, lambda *x: _resolve_physical_path(*x)),
+                                lambda: volume_roots(workspace_id))
+
+
+def _stale_batch(workspace_id: str, ops: List[Dict[str, Any]]) -> bool:
+    """A batch (execute_vfs_batch) is checked again whole before any of it runs; if any op's paths changed, every op is
+    recorded as failed and none runs."""
+    stale = next(((op, why) for op in ops for why in [_recheck(workspace_id, op)] if why), None)
+    for op in ops if stale else []:
+        why = f"Write refused at commit: {stale[1]}"
+        _abandon_queued_op(workspace_id, op, why if op is stale[0] else f"not run: {why}")
+    return stale is not None
+
+
 def _run_queued_op(workspace_id: str, op_type: str, filepath: str, content: str, op: Dict[str, Any], ledger_rows: list, emitted_mutations: list) -> None:
-    """Runs one queued op; a skipped write is recorded under its ticket instead of raising."""
+    """Runs one queued op, after checking its paths still name the files its check saw, just before it runs; a skipped
+    write is recorded under its ticket instead of raising, and a batch's (execute_vfs_batch) refusal stops the batch."""
     try:
-        _execute_single_vfs_op(workspace_id, op_type, filepath, content, op, ledger_rows, emitted_mutations)
+        with frozen_roots(workspace_id):  # the write resolves against the roots it was rechecked with
+            why = _recheck(workspace_id, {**op, "filepath": filepath})
+            if why:
+                raise (PermissionError if op.get("_batch") else _SkippedWrite)(f"Write refused at commit: {why}")
+            _execute_single_vfs_op(workspace_id, op_type, filepath, content, op, ledger_rows, emitted_mutations)
     except _SkippedWrite as skipped:
         print(f"❌ [VFS Pipeline] {skipped}")
         _abandon_queued_op(workspace_id, {**op, "filepath": filepath}, f"{type(skipped).__name__}: {skipped}")
@@ -404,7 +379,9 @@ def _vfs_commit_worker():
                 try:
                     # The write runs under its writer's origin, so pre_file_save hooks and audits see who asked for it.
                     with execution_frame(workspace_id=workspace_id, transport="WORKER", origin=task_origin, baggage=task_baggage):
-                        if action == "bulk":
+                        if action == "bulk" and data.get("batch") and _stale_batch(workspace_id, bulk_ops):
+                            bulk_done = len(bulk_ops)
+                        elif action == "bulk":
                             for op_item in bulk_ops:
                                 _run_queued_op(
                                     workspace_id,
@@ -487,11 +464,15 @@ def stop_vfs_pipeline(**kwargs):
 
 
 def is_protected_vfs_target(filepath: Optional[str], workspace_id: Optional[str] = None, is_absolute_artifact: bool = False) -> bool:
-    """True when `filepath` (or its resolved physical path) is a host-protected target or would shadow one."""
+    """True when `filepath` or its identity (the file a URI names in `workspace_id`, or a host path with its links
+    followed) is a host-protected target or would shadow one."""
     if not filepath:
         return False
-    resolved = _resolve_physical_path(filepath, workspace_id, is_absolute_artifact) if workspace_id else None
-    return _is_s8_protected_target(filepath, resolved)
+    try:
+        ident = file_identity(filepath, workspace_id, is_absolute_artifact) if workspace_id else path_identity(filepath)
+    except UnresolvablePath:
+        ident = None
+    return _is_s8_protected_target(filepath, ident)
 
 
 def execute_confirmed_protected_write(
@@ -513,71 +494,86 @@ def execute_confirmed_protected_write(
 def execute_vfs_move(workspace_id, filepath, dest_path):
     if get_current_origin() == "public":
         return {"status": "error", "message": "Public routes are strictly read-only."}, 403
-    if not str(filepath or "").strip() or not str(dest_path or "").strip():
-        return {"status": "error", "message": "A move needs a source and a destination."}, 400
-    if _is_ws(filepath) or _is_ws(dest_path):
-        return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
+    check = _door(workspace_id, {"action": "move", "filepath": filepath, "dest_path": dest_path})
+    if check["refused"]:
+        return _guard.refusal_answer(check)
+    if check["protected"]:
+        return _route_protected_mutation("move", workspace_id, filepath, dest_path=dest_path)
     resolved_src = _resolve_physical_path(filepath, workspace_id)
     resolved_dest = _resolve_physical_path(dest_path, workspace_id)
-    _authorize_write(resolved_src, resolved_dest)
-    if _protected_hit(filepath, dest_path, resolved_src, resolved_dest):
-        return _route_protected_mutation("move", workspace_id, filepath, dest_path=dest_path)
     src_text = None
     if resolved_src:
         with VFSTransaction(workspace_id) as vfs:
             src_text = vfs.read(filepath)
     seq = _stage_pending_writes((resolved_src, _VFS_TOMBSTONE), (resolved_dest if src_text is not None else None, src_text))
-    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "move", "dest_path": dest_path, "_pending_seq": seq})
+    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "move", "dest_path": dest_path, "_pending_seq": seq, "_identities": _guard.carried(check)})
     return {"status": "accepted", "message": f"File move queued.", "ticket": seq}, 202
 def execute_vfs_delete(workspace_id, filepath):
     if get_current_origin() == "public":
         return {"status": "error", "message": "Public routes are strictly read-only."}, 403
-    if not str(filepath or "").strip():
-        return {"status": "error", "message": "A delete needs a path."}, 400
-    if _is_ws(filepath):
-        return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
-    resolved_path = _resolve_physical_path(filepath, workspace_id)
-    _authorize_write(resolved_path)
-    if _protected_hit(filepath, resolved_path):
+    check = _door(workspace_id, {"action": "delete", "filepath": filepath})
+    if check["refused"]:
+        return _guard.refusal_answer(check)
+    if check["protected"]:
         return _route_protected_mutation("delete", workspace_id, filepath)
+    resolved_path = _resolve_physical_path(filepath, workspace_id)
     seq = _stage_pending_write(resolved_path, _VFS_TOMBSTONE)
-    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "delete", "_pending_seq": seq})
+    _enqueue_vfs_write(workspace_id, filepath, "", {"action": "delete", "_pending_seq": seq, "_identities": _guard.carried(check)})
     return {"status": "accepted", "message": f"File deletion queued.", "ticket": seq}, 202
 
 def execute_vfs_bulk(workspace_id, operations):
+    """Queues a list of operations item by item: the door checks them all first (a write-gate refusal raises for the
+    whole list), then a read-only or otherwise refused item is skipped and listed under `refused`, a protected item
+    goes to the host's handler (`protected`), and the rest are queued as one bulk write."""
     if get_current_origin() == "public":
         return {"status": "error", "message": "Public routes are strictly read-only."}, 403
-    operations = list(operations or [])  # walked twice below: a generator would be used up by the first pass
-    sanitized = []
-    tickets: List[Optional[int]] = []  # one per item given, None for an item not queued (read-only or protected)
-    protected_results = []
-    def _paths(op):  # the paths an item writes: its file, a move's destination, a save's old file ('' for only spaces)
-        fp = op.get("filepath", "") if str(op.get("filepath") or "").strip() else ""
-        dest = op.get("dest_path", "") if str(op.get("dest_path") or "").strip() else ""
-        old = op.get("delete_source") if op.get("action", "save") == "save" and op.get("delete_source") != fp else None
-        return fp, dest, old
-    for op in operations:  # every item is checked before any is staged: a refused bulk write leaves nothing behind
-        if not any(_is_ws(p) for p in _paths(op)):
-            is_abs = op.get("is_absolute_artifact")
-            _authorize_write(*(_resolve_physical_path(p, workspace_id, is_abs) for p in _paths(op) if p))
-    for op in operations:
-        fp, dest, old = _paths(op)
+    checks = _check(workspace_id, list(operations or []))  # every item is checked before any is staged
+    for check in checks:
+        if check["gate_error"] is not None:
+            raise check["gate_error"]
+    return _queue_checked(workspace_id, checks)
+
+
+def execute_vfs_batch(workspace_id, operations):
+    """The write transaction: a whole list of plain operations (save, delete, move, a save with delete_source) is
+    resolved to identities and checked once by the door, and queued as one bulk write only if every operation passes;
+    otherwise nothing is staged and VFSBatchRefused names each refused path (a protected one included: a batch is not
+    split for the host's handler). Returns execute_vfs_bulk's answer, with a ticket per operation."""
+    if get_current_origin() == "public":
+        raise VFSBatchRefused([{"filepath": "", "kind": "refused", "reason": "Public routes are strictly read-only."}])
+    checks = _check(workspace_id, list(operations or []))
+    refused = [item for check in checks for item in check["refused"] + [
+        {"filepath": path, "kind": "protected", "reason": _PROTECTED_WRITE_MESSAGE} for path in check["protected"]]]
+    if refused:
+        raise VFSBatchRefused(refused)
+    return _queue_checked(workspace_id, checks, batch=True)
+
+
+def _queue_checked(workspace_id, checks, batch=False):
+    """Stages and queues the operations the door passed, in one bulk write; the answer lists one ticket per operation
+    (None for one not queued), the refused paths, and the handler's answers for protected ones."""
+    sanitized, refused, protected_results = [], [], []
+    tickets: List[Optional[int]] = []
+    for check in checks:
+        op, named = check["op"], dict(_guard._op_paths(check["op"]))  # its file, a move's destination, a save's old file
+        fp, dest, old = named.get("filepath", ""), named.get("dest_path", ""), named.get("delete_source")
         tickets.append(None)
-        if any(_is_ws(p) for p in (fp, dest, old)):
+        if check["refused"]:  # refused for what it names, before any handler
+            refused.extend(check["refused"])
             continue
-        if _protected_hit(fp, dest, old, *(_resolve_physical_path(p, workspace_id, op.get("is_absolute_artifact")) for p in (fp, dest, old) if p)):
+        if check["protected"]:
             body, status = _route_protected_mutation(
                 op.get("action", "save"), workspace_id, fp, dest_path=dest or None, content=op.get("content"), data=op,
             )
             protected_results.append({**(body if isinstance(body, dict) else {"result": body}), "filepath": fp, "status_code": status})  # the handler's code wins
             continue
-        op_copy = dict(op)
-        act = op_copy.get("action", "save")
+        op_copy = {**_guard.caller_data(op, check), "_identities": _guard.carried(check), "_batch": batch}
+        act, old = op_copy.get("action", "save"), op_copy.get("delete_source")
         is_abs = op_copy.get("is_absolute_artifact")
-        if act == "delete" and fp:
+        if act == "delete":
             res_p = _resolve_physical_path(fp, workspace_id, is_abs)
             op_copy["_pending_seq"] = _stage_pending_write(res_p, _VFS_TOMBSTONE)
-        elif act == "move" and fp and dest:
+        elif act == "move":
             res_s = _resolve_physical_path(fp, workspace_id, is_abs)
             res_d = _resolve_physical_path(dest, workspace_id, is_abs)
             src_text = None
@@ -585,20 +581,21 @@ def execute_vfs_bulk(workspace_id, operations):
                 with VFSTransaction(workspace_id) as vfs:
                     src_text = vfs.read(fp, is_absolute_artifact=bool(is_abs))
             op_copy["_pending_seq"] = _stage_pending_writes((res_s, _VFS_TOMBSTONE), (res_d if src_text is not None else None, src_text))
-        elif act == "save" and fp:
+        else:
             res_p = _resolve_physical_path(fp, workspace_id, is_abs)
             res_old = _resolve_physical_path(old, workspace_id, is_abs) if old else None
             op_copy["_pending_seq"] = _stage_pending_writes((res_old, _VFS_TOMBSTONE), (res_p, op_copy.get("content", "")))
-        else:
-            continue  # nothing to stage (no path, a move with no destination, an unknown action): not queued
+            record_vfs_ancestor(workspace_id, res_p or fp, op_copy.get("content", ""))
         tickets[-1] = op_copy.get("_pending_seq")
         sanitized.append(op_copy)
     if sanitized:
-        _enqueue_vfs_write(workspace_id, "", "", {"action": "bulk", "operations": sanitized})
+        _enqueue_vfs_write(workspace_id, "", "", {"action": "bulk", "operations": sanitized, "batch": batch})
     result = {
-        "status": "accepted", "message": f"Bulk operation ({len(sanitized)} item(s)) queued.", "operations": sanitized,
-        "tickets": tickets,
+        "status": "accepted", "message": f"Bulk operation ({len(sanitized)} item(s)) queued.", "tickets": tickets,
+        "operations": [{k: v for k, v in op.items() if k not in ("_identities", "_batch")} for op in sanitized],  # no real path
     }
+    if refused:
+        result["refused"] = refused
     if protected_results:
         result["protected"] = protected_results
     return result, 202
@@ -608,13 +605,10 @@ def execute_vfs_save(workspace_id, filepath, content, data=None):
     data = dict(data or {})
     if not str(filepath or "").strip() or data.get("action", "save") not in ("save", "delete"):
         return {"status": "error", "message": "A save needs a path, and an action of 'save' or 'delete'."}
-    if _is_ws(filepath) or _is_ws(data.get("delete_source")):
-        print(f"🛑 [VFS Security] Write dropped: Virtual mount '{filepath if _is_ws(filepath) else data.get('delete_source')}' is strictly read-only.")
-        return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}
-    resolved_path = _resolve_physical_path(filepath, workspace_id, data.get("is_absolute_artifact"))
-    _authorize_write(resolved_path, _resolve_physical_path(data["delete_source"], workspace_id, data.get("is_absolute_artifact"))
-                     if data.get("delete_source") else None)
-    if _protected_hit(filepath, resolved_path, data.get("delete_source")):
+    check = _door(workspace_id, {**data, "action": data.get("action", "save"), "filepath": filepath})
+    if check["refused"]:  # save answers with its body alone
+        return _guard.refusal_answer(check)[0]
+    if check["protected"]:
         body, _status = _route_protected_mutation(
             "delete" if data.get("action") == "delete" else "save", workspace_id, filepath, content=content, data=data,
         )
@@ -624,12 +618,8 @@ def execute_vfs_save(workspace_id, filepath, content, data=None):
             elif isinstance(body, dict) and "status_code" in body:  # under 400, a code of the body's own can't turn it into a refusal
                 body = {k: v for k, v in body.items() if k != "status_code"}
         return body
-    # Pre-flight Volume Validation
-    if not data.get("is_absolute_artifact"):
-        if not resolved_path:
-            print(f"⚠️ [VFS] Save dropped: Volume for '{filepath}' is not mounted.")
-            return {"status": "error", "message": f"Volume for '{filepath}' is not mounted."}
-    action = data.get("action", "save")
+    resolved_path = _resolve_physical_path(filepath, workspace_id, data.get("is_absolute_artifact"))
+    action, data = data.get("action", "save"), {**_guard.caller_data(data, check), "_identities": _guard.carried(check)}
     if action == "delete":
         data["_pending_seq"] = _stage_pending_write(resolved_path, _VFS_TOMBSTONE)
     elif action == "save":
@@ -731,54 +721,66 @@ class VFSTransaction:
     """
     Provides dual-mode immediate queue dispatch and atomic buffered context-manager transactions for VFS mutations.
 
-    A mutation of a protected target is never buffered: it goes to the host's protected-write handler at once and the
-    caller gets the handler's answer. It writes nothing, so it does not weaken the transaction's atomicity, and it is
-    not withdrawn if the transaction later fails (the host keeps it, for example as a pending change).
+    Inside a transaction a mutation of a protected target is held, not buffered (the caller gets 'buffered'): it goes
+    to the host's protected-write handler only once the transaction commits, after its writes pass, and the handler's
+    answers are then in `protected`. A refused transaction proposes nothing. Outside one it goes to the handler at once.
     """
     def __init__(self, workspace_id):
         self.workspace_id = workspace_id
-        self._buffer = []
-        self._in_transaction = False
+        self._buffer, self._proposals, self.protected, self._in_transaction = [], [], [], False
+
+    def _propose(self, op):
+        """Holds a protected change for the commit; with no handler registered nothing could take it: the transaction is
+        refused whole, like any other refusal."""
+        if _guard._PROTECTED_WRITE_HANDLER is None:
+            raise VFSBatchRefused([{"filepath": op["filepath"], "kind": "protected", "reason": _PROTECTED_WRITE_MESSAGE}])
+        self._proposals.append(op)
+        return {"status": "buffered", "message": f"Change to protected {op['filepath']} held until the transaction commits."}, 202
 
     def save(self, filepath, content, data=None):
         data = dict(data or {})
         if not data.get("is_absolute_artifact") and filepath and "://" not in str(filepath):
             raise ValueError(f"Non-canonical URI rejected by VFS save (missing scheme:// prefix): '{filepath}'")
-        if _is_ws(filepath) or _is_ws(data.get("delete_source")):  # refused before buffering or the unchanged check
-            return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}
-        resolved = _resolve_physical_path(filepath, self.workspace_id, data.get("is_absolute_artifact"))
-        if not data.get("is_absolute_artifact") and not resolved:
-            print(f"⚠️ [VFS] Transaction dropped: Volume for '{filepath}' is not mounted.")
-            return {"status": "error", "message": f"Volume for '{filepath}' is not mounted."}
-        if self._in_transaction and not _protected_hit(filepath, resolved, data.get("delete_source")):
+        if get_current_origin() == "public":  # before buffering or the unchanged answer, which would tell what a file holds
+            return {"status": "error", "message": "Public routes are strictly read-only."}
+        check = _door(self.workspace_id, {**data, "action": data.get("action", "save"), "filepath": filepath})
+        if check["refused"] and self._in_transaction:  # a transaction is written whole or not at all
+            raise VFSBatchRefused(check["refused"])
+        if check["refused"]:
+            return _guard.refusal_answer(check)[0]
+        if self._in_transaction and check["protected"]:
+            return self._propose({**data, "action": data.get("action", "save"), "filepath": filepath, "content": content})[0]
+        if self._in_transaction:
             self._buffer.append((filepath, content, data))
             return {"status": "buffered", "message": f"File {filepath} buffered in transaction."}
-        # A protected save is handed to the host at once, so the caller sees its answer (see _route_protected_mutation).
-        if get_current_origin() == "public":  # checked before the unchanged answer, which would tell what a file holds
-            return {"status": "error", "message": "Public routes are strictly read-only."}
-        _authorize_write(resolved, _resolve_physical_path(data["delete_source"], self.workspace_id, data.get("is_absolute_artifact"))
-                         if data.get("delete_source") else None)
-        # Pre-flight Idempotency Gatekeeper: fast-path size + RAM cache check (execute_vfs_save authorizes again; harmless)
+        resolved = _resolve_physical_path(filepath, self.workspace_id, data.get("is_absolute_artifact"))
         if data.get("action", "save") == "save" and not data.get("delete_source") and resolved and not _pending_for(resolved) \
-                and not _protected_hit(filepath, resolved) \
-                and _is_file_identical(resolved, content, ignore_pending=True):  # execute_vfs_save's rule; a protected file goes to the handler
-            return {"status": "accepted", "message": f"File {filepath} unchanged (idempotent)."}
-        return execute_vfs_save(self.workspace_id, filepath, content, data)
+                and not check["protected"] and _is_file_identical(resolved, content, ignore_pending=True):
+            return {"status": "accepted", "message": f"File {filepath} unchanged (idempotent)."}  # execute_vfs_save's rule
+        return execute_vfs_save(self.workspace_id, filepath, content, data)  # a protected save goes to the handler there
+
+    def _admit(self, op):
+        """Inside a transaction, a delete or move passes the door as it is buffered, in the rules' order: a refusal
+        raises VFSBatchRefused (the transaction is written whole or not at all), a protected one is handed to the host's
+        handler at once (after the gate), else it is buffered (None)."""
+        if get_current_origin() == "public":
+            return {"status": "error", "message": "Public routes are strictly read-only."}, 403
+        check = _door(self.workspace_id, op)
+        if check["refused"]:
+            raise VFSBatchRefused(check["refused"])
+        if check["protected"]:
+            return self._propose(op)
+        self._buffer.append((op["filepath"], "", {k: v for k, v in op.items() if k != "filepath"}))
+        return None
 
     def delete(self, filepath, data=None):
         """Ergonomic wrapper for queuing an atomic VFS deletion."""
         data = dict(data or {})
         if not data.get("is_absolute_artifact") and filepath and "://" not in str(filepath):
             raise ValueError(f"Non-canonical URI rejected by VFS delete (missing scheme:// prefix): '{filepath}'")
-        if _is_ws(filepath):  # refused at once, not buffered
-            return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
         data["action"] = "delete"
-        resolved = _resolve_physical_path(filepath, self.workspace_id, data.get("is_absolute_artifact"))
-        if self._in_transaction and _protected_hit(filepath, resolved):
-            return _route_protected_mutation("delete", self.workspace_id, filepath, data=data)
         if self._in_transaction:
-            self._buffer.append((filepath, "", data))
-            return {"status": "buffered", "message": "File deletion buffered."}, 202
+            return self._admit({**data, "filepath": filepath}) or ({"status": "buffered", "message": "File deletion buffered."}, 202)
         if data.get("ignore_ledger") or data.get("is_absolute_artifact"):
             res = execute_vfs_save(self.workspace_id, filepath, "", data)
             return res, 202
@@ -791,40 +793,40 @@ class VFSTransaction:
             (filepath and "://" not in str(filepath)) or (dest_path and "://" not in str(dest_path))
         ):
             raise ValueError(f"Non-canonical URI rejected by VFS move (missing scheme:// prefix): '{filepath}' -> '{dest_path}'")
-        if _is_ws(filepath) or _is_ws(dest_path):  # refused at once, not buffered
-            return {"status": "error", "message": "Cross-workspace virtual mounts ('ws://') are strictly read-only."}, 403
         data["action"] = "move"
         data["dest_path"] = dest_path
-        if self._in_transaction and _protected_hit(filepath, dest_path):
-            return _route_protected_mutation("move", self.workspace_id, filepath, dest_path=dest_path, data=data)
         if self._in_transaction:
-            self._buffer.append((filepath, "", data))
-            return {"status": "buffered", "message": "File move buffered."}, 202
+            return self._admit({**data, "filepath": filepath}) or ({"status": "buffered", "message": "File move buffered."}, 202)
         return execute_vfs_move(self.workspace_id, filepath, dest_path)
 
     def bulk(self, operations: List[Dict[str, Any]]):
-        """Queues a batch of VFS operations (move, delete, save) in a single atomic commit."""
-        if self._in_transaction:
-            protected_results = []
-            buffered = []
-            for op in (operations or []):
-                fp = op.get("filepath", "")
-                dest = op.get("dest_path", "")
-                content = op.get("content", "")
-                if _protected_hit(fp, dest):
-                    body, status = _route_protected_mutation(
-                        op.get("action", "save"), self.workspace_id, fp, dest_path=dest or None, content=content, data=op,
-                    )
-                    protected_results.append({**(body if isinstance(body, dict) else {"result": body}), "filepath": fp, "status_code": status})  # the handler's code wins
-                    continue
-                op_copy = dict(op)
-                self._buffer.append((fp, content, op_copy))
+        """Queues a batch of VFS operations (move, delete, save) in a single atomic commit. Inside a transaction the
+        operations pass the door as they are buffered: a gate refusal or any other refusal raises (nothing buffered), a
+        protected one goes to the host's handler at once."""
+        if not self._in_transaction:
+            return execute_vfs_bulk(self.workspace_id, operations)
+        if get_current_origin() == "public":
+            return {"status": "error", "message": "Public routes are strictly read-only."}, 403
+        operations, protected_results, buffered = list(operations or []), [], []
+        checks = _check(self.workspace_id, operations)
+        for check in checks:
+            if check["gate_error"] is not None and all(r["kind"] == "refused" for r in check["refused"]):
+                raise check["gate_error"]
+        refused = [r for check in checks for r in check["refused"]]
+        if refused:  # a transaction is written whole or not at all
+            raise VFSBatchRefused(refused)
+        for op, check in zip(operations, checks):
+            fp, dest, content = op.get("filepath", ""), op.get("dest_path", ""), op.get("content", "")
+            if check["protected"]:
+                body, status = self._propose(dict(op))
+                protected_results.append({**body, "filepath": fp, "status_code": status})
+            else:
+                self._buffer.append((fp, content, dict(op)))
                 buffered.append(op)
-            result = {"status": "buffered", "operations": buffered}
-            if protected_results:
-                result["protected"] = protected_results
-            return result, 202
-        return execute_vfs_bulk(self.workspace_id, operations)
+        result = {"status": "buffered", "operations": buffered}
+        if protected_results:
+            result["protected"] = protected_results
+        return result, 202
 
     def evict_cache(self, resolved_path: str, preserve_ancestors: bool = False) -> None:
         evict_vfs_cache(resolved_path, preserve_ancestors=preserve_ancestors)
@@ -842,7 +844,7 @@ class VFSTransaction:
         return three_way_merge_text(base_text, disk_text, incoming_text)
     def read_with_revision(self, filepath, is_absolute_artifact=False) -> Tuple[Optional[int], Optional[str]]:
         """Resolves and reads `(revision_token, content)`, Read-Your-Writes, after the read gate (#145), cached or not."""
-        if not is_absolute_artifact and filepath and "://" not in str(filepath):
+        if filepath and not names_a_file(filepath, is_absolute_artifact):  # a bare path or an empty scheme: no guessing
             raise ValueError(f"Non-canonical URI rejected by VFS read (missing scheme:// prefix): '{filepath}'")
         resolved = _authorize_read(_resolve_physical_path(filepath, self.workspace_id, is_absolute_artifact))
         if self._in_transaction and self._buffer:
@@ -856,35 +858,29 @@ class VFSTransaction:
         return self.read_with_revision(filepath, is_absolute_artifact=is_absolute_artifact)[1]
 
     def __enter__(self):
-        self._in_transaction, self._buffer = True, []
+        self._in_transaction, self._buffer, self._proposals, self.protected = True, [], [], []
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._in_transaction = False
-        if exc_type is None and self._buffer:
-            if len(self._buffer) == 1:
-                filepath, content, data = self._buffer[0]
-                execute_vfs_save(self.workspace_id, filepath, content, data)
-            else:
-                execute_vfs_bulk(self.workspace_id, [
-                    {**dict(data or {}), "action": (data or {}).get("action", "save"), "filepath": fp, "content": content}
-                    for fp, content, data in self._buffer
-                ])
-        self._buffer = []
+        """Commits the buffer as one transaction (execute_vfs_batch), one write or several: checked again whole, it
+        raises VFSBatchRefused and stages nothing when any of them, or a held protected change, is refused. Only then
+        are the held protected changes handed to the host's handler, in order (answers in `protected`)."""
+        self._in_transaction, buffer, proposals, self._buffer, self._proposals = False, self._buffer, self._proposals, [], []
+        refused = [r for check in _check(self.workspace_id, proposals) for r in check["refused"]] if exc_type is None and proposals else []
+        if refused:  # the held proposals pass the door again, then the writes; only then do the proposals go out
+            raise VFSBatchRefused(refused)
+        if exc_type is None and buffer:
+            execute_vfs_batch(self.workspace_id, [{**dict(data or {}), "action": (data or {}).get("action", "save"), "filepath": fp,
+                                                   "content": content} for fp, content, data in buffer])
+        for op in proposals if exc_type is None else []:
+            body, code = _route_protected_mutation(op["action"], self.workspace_id, op["filepath"], dest_path=op.get("dest_path"),
+                                                   content=op.get("content"), data={k: v for k, v in op.items() if k not in ("filepath", "content")})
+            self.protected.append({**(body if isinstance(body, dict) else {"result": body}), "filepath": op["filepath"], "status_code": code})
 
     def walk(self, directory_path, exts=None):
-        """Safely sweeps a directory within the workspace bounds, yielding strict workspace-relative file paths."""
-        resolved_dir = _resolve_physical_path(directory_path, self.workspace_id)
-        if not resolved_dir or not os.path.exists(resolved_dir):
-            return
-        for root, dirs, files in os.walk(resolved_dir):
-            ignored_dirs = hooks.emit_first('request_vfs_ignore_dirs', workspace_id=self.workspace_id, default=[])
-            dirs[:] = [d for d in dirs if d not in ignored_dirs]
-            for file in files:
-                if exts and not any(file.endswith(ext) for ext in exts):
-                    continue
-                rel = os.path.relpath(Path(root).joinpath(file).as_posix(), resolved_dir).replace('\\', '/')
-                yield directory_path if rel == '.' else (rel if not directory_path else f"{directory_path.rstrip('/')}/{rel}")
+        """Safely sweeps a directory within the workspace bounds, yielding strict workspace-relative file paths
+        (akasa.vfs_router.walk_uris: nothing for a bare path, nothing in a different volume with its own driver)."""
+        yield from walk_uris(directory_path, self.workspace_id, exts)
 
 
 class MemoryVFSTransaction(VFSTransaction):

@@ -74,10 +74,11 @@ class TestGitPathsNeedTheReadPermission(AuthoritySandbox):
                 vfs.read_with_revision("vfs://alpha/.git/config")
 
     def test_the_gate_comes_before_the_transactions_buffer(self):
-        with execution_frame(workspace_id=self.workspace_id, origin="agent"), VFSTransaction(self.workspace_id) as vfs:
-            vfs.save("vfs://alpha/.git/config", "buffered\n")  # refused at commit; the read is refused before it
-            with self.assertRaises(PermissionError):
-                vfs.read("vfs://alpha/.git/config")
+        with VFSTransaction(self.workspace_id) as vfs:  # a person buffers the write (since 0.16 the gate runs as it is buffered)
+            with execution_frame(workspace_id=self.workspace_id, origin="ui"):
+                vfs.save("vfs://alpha/.git/config", "buffered\n")
+            with execution_frame(workspace_id=self.workspace_id, origin="agent"), self.assertRaises(PermissionError):
+                vfs.read("vfs://alpha/.git/config")  # a machine can't read it out of the buffer
             vfs._buffer = []
 
     def test_the_gate_judges_a_link_by_its_target(self):

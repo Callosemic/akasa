@@ -207,30 +207,26 @@ akasa/
 │   ├── uri.py                      # Ring 0: Universal Resource Identifier parser and normalizer
 │   │   └── class AkasaURI          # Zero-knowledge Universal Resource Identifier.
 │   ├── utils.py                    # Ring 2: Unified compatibility facade re-exporting Ring 0 (context) and Ring 2 (state)
-│   ├── vfs.py                      # Ring 2: Virtual File System, volume router, and async write queue (re-exports vfs_guard's names)
-│   │   ├── def set_vfs_artifact_path_resolver(resolver_fn) # DI Interface: Ring 2 state module binds resolve_system_artifact_path so vfs.py has zero upward dependencies.
+│   ├── vfs.py                      # Ring 2: Virtual File System, the one write door, and async write queue (re-exports vfs_router's, vfs_guard's and vfs_identity's names)
 │   │   ├── def drain_write_queue(timeout) # Blocks until every queued VFS write has reached disk; on failure, logs and returns (test-harness use).
 │   │   ├── def reset()             # Drains the async write queue, then purges the VFS read cache, pending write overlay, and ancestor ring buffer for isolated test harnesses.
 │   │   ├── def compute_vfs_sha256(text) # Computes deterministic SHA-256 hash of file content for causal receipts.
 │   │   ├── def record_vfs_ancestor(workspace_id, filepath_or_resolved, text, text_hash) # Records file revision in the in-memory ancestor ring buffer.
 │   │   ├── def lookup_vfs_ancestor(workspace_id, filepath_or_resolved, base_hash, fallback_base_content) # Retrieves historical file content from ancestor cache by hash.
 │   │   ├── def get_vfs_cache_stats() # Returns public telemetry statistics for the VFS read cache and write queue.
-│   │   ├── class DefaultVFSDriver  # Standard filesystem VFS driver mapping logical paths to physical volume targets.
 │   │   ├── def set_mount_authorizer(authorizer_fn) # DI Interface: Host OS registers its peer-to-peer mount authorization policy.
-│   │   ├── class InterWorkspaceVFSDriver # Zero-copy Inter-Workspace VFS Driver (ws://<source_workspace_id>/<domain>/<relative_path>).
-│   │   ├── def register_driver(scheme, driver_instance, volume) # Registers a custom VFS driver for a URI scheme or volume.
-│   │   ├── def mount_volume(workspace_id, scheme, volume, physical_target) # Binds a logical volume target to a physical directory path.
-│   │   ├── def resolve_physical_path(filepath, workspace_id, is_absolute_artifact) # Public SSOT gateway for resolving a canonical URI to its physical host path.
+│   │   ├── class InterWorkspaceVFSDriver # Zero-copy Inter-Workspace VFS Driver (ws://<source_workspace_id>/<domain>/<relative_path>); registered into vfs_router's drivers.
 │   │   ├── def sync_vfs_barrier(workspace_id, timeout, seqs) # Waits until VFS writes queued before the call are flushed; with seqs (write tickets), raises VFSWriteError for any that failed.
 │   │   ├── def start_vfs_pipeline(**kwargs) # Starts the background worker thread for asynchronous VFS writes.
 │   │   ├── def stop_vfs_pipeline(**kwargs) # Drains and terminates the background VFS commit worker thread.
-│   │   ├── def is_protected_vfs_target(filepath, workspace_id, is_absolute_artifact) # True when filepath (or, given a workspace, the physical path it resolves to) is a host-protected target or would shadow one.
+│   │   ├── def is_protected_vfs_target(filepath, workspace_id, is_absolute_artifact) # True when filepath or its identity (the file a URI names in the workspace, or a host path with links followed) is a host-protected target or would shadow one.
 │   │   ├── def execute_confirmed_protected_write(workspace_id, filepath, content, data) # Writes or deletes one protected target for the host's human confirmation path; every other guard still applies.
-│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # Queues an atomic file move; protected targets are routed to the host handler.
-│   │   ├── def execute_vfs_delete(workspace_id, filepath) # Queues an atomic file deletion; protected targets are routed to the host handler.
-│   │   ├── def execute_vfs_bulk(workspace_id, operations) # Queues a batch of VFS operations for atomic commit; protected items are routed to the host handler.
-│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # Stages and queues an atomic file save; protected targets are routed to the host handler.
-│   │   ├── class VFSTransaction    # Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations are never buffered and go to the host handler at once.
+│   │   ├── def execute_vfs_move(workspace_id, filepath, dest_path) # Queues an atomic file move through the one write door; protected targets are routed to the host handler, refused paths answered 400/403.
+│   │   ├── def execute_vfs_delete(workspace_id, filepath) # Queues an atomic file deletion through the one write door; protected targets are routed to the host handler, refused paths answered 400/403.
+│   │   ├── def execute_vfs_bulk(workspace_id, operations) # Checks every item through the one write door, then queues item by item: refused items listed under `refused`, protected ones routed to the host handler.
+│   │   ├── def execute_vfs_batch(workspace_id, operations) # The write transaction: queued only if every operation passes the one write door; otherwise VFSBatchRefused names each refused path and nothing is staged.
+│   │   ├── def execute_vfs_save(workspace_id, filepath, content, data) # Stages and queues an atomic file save through the one write door; protected targets are routed to the host handler.
+│   │   ├── class VFSTransaction    # Immediate or buffered (context-manager) VFS mutations with read_with_revision() causal tokens; protected mutations (by identity) are held and go to the host handler only once the transaction's writes pass (answers in `protected`); the buffer, one write or several, commits through execute_vfs_batch.
 │   │   └── class MemoryVFSTransaction(VFSTransaction) # Canonical in-memory VFSTransaction backed by a dict (`files`), implementing the full VFS contract without disk I/O.
 │   ├── vfs_ancestors.py            # Merge bases: the recent versions of each file, by physical path and content hash, for three-way merges (split out of vfs.py).
 │   │   ├── def content_sha256(text) # Computes a SHA-256 hash of the provided text string.
@@ -242,10 +238,36 @@ akasa/
 │   ├── vfs_guard.py                # The write guards (protected targets, the protected-write handler, the configuration gate) move out of vfs.py, as planned in Part 5 of the de...
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
 │   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
-│   │   ├── def authorize_vfs_write() # The check every VFS save, move, delete and bulk write passes, for a host that writes a file outside the VFS (a multipart upload): raises Per...
+│   │   ├── def authorize_vfs_write() # The configuration and secret gate every VFS write passes, for a host that writes a file outside the VFS: hands the authorizer each path's identity, refuses a path with none.
 │   │   ├── def set_vfs_read_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the read gate.
 │   │   ├── def authorize_vfs_read() # The read gate every VFS read passes, for a host that reads a file outside the VFS (a binary download): raises PermissionError when the activ...
-│   │   └── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
+│   │   ├── def set_protected_write_handler(handler) # DI Interface: the host decides what happens to a mutation that touches a protected target; without a handler it is refused.
+│   │   ├── class VFSBatchRefused(PermissionError) # A write refused whole, nothing staged; `refused` lists each refused path as the caller named it, with kind and reason.
+│   │   ├── def caller_data(data, check) # A caller's data as queued for the commit worker: without private ('_') keys, so only akasa sets its own (_identities, _batch, _pending_seq:...
+│   │   ├── def check_write_batch(workspace_id, operations, locate, is_read_only, ...) # The one write door's check, for a whole batch of plain operations ({action: save|delete|move, filepath, content, dest_path, delete_source, i...
+│   │   ├── def carried(check)      # The identities a check saw, by role, carried to the commit.
+│   │   ├── def recheck_write(op, locate, roots) # At commit: why an operation's paths no longer name the files its check saw (the identities it carries as `_identities`), or None when each s...
+│   │   ├── def for_one_call(check) # A per-call write's check in the rules' order: a path refused for what it names goes to no handler; else the gate's own refusal is raised; else protected goes to the handler.
+│   │   └── def refusal_answer(check) # The answer to a refused write: 400 when its paths name no file (invalid, unresolvable), 403 otherwise; nothing queued.
+│   ├── vfs_identity.py             # Ring 0: file identity: the real file a path names (links followed, case folded below the mount point of a case-insensitive volume, a new file as its folder's real path plus its name).
+│   │   ├── class UnresolvablePath(ValueError) # A path that names no file akasa can identify (kind: unresolvable or outside_volume); callers refuse it, never skip it.
+│   │   ├── class FileIdentity(str) # A file's identity: compares, hashes and pickles by value; `real` (as spelled on disk), `folded`, `volume` and `uri` (None outside every volume), contains(other) by whole path segments.
+│   │   ├── def set_case_probe(probe) # DI Interface: replaces how a volume's case sensitivity is detected (unknown counts as insensitive).
+│   │   └── def reset()             # Forgets what was learned about volumes (case sensitivity, mount points).
+│   ├── vfs_router.py               # Ring 2: the volume router, split out of vfs.py (which re-exports it): mount table, drivers, URI to host path, and identities from a URI or a real path, located in their volume.
+│   │   ├── def set_vfs_artifact_path_resolver(resolver_fn) # DI Interface: Ring 2 state module binds resolve_system_artifact_path so the router has zero upward dependencies.
+│   │   ├── class DefaultVFSDriver  # Standard filesystem VFS driver mapping logical paths to physical volume targets; a path is judged by the deepest volume it lands in: '..' above it, out of every volume, or into a volume with its own driver resolves to None.
+│   │   ├── def register_driver(scheme, driver_instance, volume) # Registers a custom VFS driver for a URI scheme or volume.
+│   │   ├── def mount_volume(workspace_id, scheme, volume, physical_target) # Binds a logical volume target to a physical directory path.
+│   │   ├── def resolve_physical_path(filepath, workspace_id, is_absolute_artifact) # Public SSOT gateway for resolving a canonical URI to its physical host path; a bare path names nothing (None).
+│   │   ├── def frozen_roots(workspace_id) # The volume roots reused for a write-door pass or a queued write at commit while the mount table's generation stands.
+│   │   ├── def volume_roots(workspace_id) # The identity of every mounted volume's root folder in the workspace, located; cached on the mount table's generation (and each folder's real path and stat, the case probe's generation).
+│   │   ├── def located(ident, workspace_id, own) # `ident` with where it lives: the deepest mounted volume holding it and its canonical URI there, or None and None outside every volume.
+│   │   ├── def file_identity(filepath, workspace_id, is_absolute_artifact) # The identity of the file a URI names (URIs only; a real absolute path with is_absolute_artifact), located; a link out of every volume is the file it points at, located outside; raises UnresolvablePath.
+│   │   ├── def write_identity(filepath, workspace_id, is_absolute_artifact, resolve) # The identity a write acts on: a bare path is refused (invalid), a link out of every volume or into a volume with its own driver is outside_volume.
+│   │   ├── def names_a_file(filepath, is_absolute_artifact) # True for a URI with a scheme, or with is_absolute_artifact a real absolute path.
+│   │   ├── def walk_uris(directory_path, workspace_id, exts) # The file URIs under a folder URI (VFSTransaction.walk): none for a bare path; no folder in a different volume with its own driver; a file link only when the router serves it.
+│   │   └── def path_identity(path, workspace_id) # The identity of an absolute filesystem path (paths only), located: the same identity file_identity gives for a URI naming that file.
 │   ├── vfs_tickets.py              # Write tickets: the record of queued VFS writes that failed, and VFSWriteError, which reports them (split out of vfs.py).
 │   │   ├── class VFSWriteNotLanded(Exception) # A write that is not on disk.
 │   │   ├── class VFSWriteError(VFSWriteNotLanded, OSError) # A queued VFS write whose ticket was passed to sync_vfs_barrier failed.
@@ -311,10 +333,11 @@ akasa/
 │       ├── 0012_host_protected_vfs_targets_and_sandbox_drainage.md # ADR 0012: Host-Protected VFS Targets, Import Shadowing Defense, and Pre-Reset Write Drainage
 │       ├── 0013_process_tree_termination_and_verbatim_shell_execution.md # ADR 0013: Process-Tree Termination on Timeout and Verbatim Shell Command Execution
 │       ├── 0014_host_protected_write_policy_and_execution_origin.md # ADR 0014: Host Policy for Protected Writes and Execution Origin
-│       ├── 0015_public_origin_readonly_vfs_bounded_cache_and_baggage.md # ADR 0015: Public-Origin Read-Only VFS Boundary, Ring 0 BoundedCache, ExecutionFrame Baggage Propagation, and MemoryVFSTransaction│       ├── archived/               # Baseline architectural decisions assimilated into kernel
+│       ├── 0015_public_origin_readonly_vfs_bounded_cache_and_baggage.md # ADR 0015: Public-Origin Read-Only VFS Boundary, Ring 0 BoundedCache, ExecutionFrame Baggage Propagation, and MemoryVFSTransaction
 │       ├── 0016_immediate_job_cancellation_scratch_confinement_and_streaming_output.md # ADR 0016: Immediate-Job Cancellation, Job-Owned Scratch Confinement, Streaming Process Output, and Ring 4 Settings Extraction.
 │       ├── 0017_origins_and_authority.md # ADR 0017, Origins and Authority: every call carries an origin, inherited and never invented; one predicate for what machines may call; confi...
 │       ├── 0018_write_tickets_and_write_outcomes.md # ADR 0018, Write Tickets and Write Outcomes: every queued write has a ticket; a write that didn't land is failed, refused or held; writers that promise a result raise.
+│       ├── 0019_file_identity_one_write_door_and_mount_generation.md # ADR 0019: File Identity, Mount-Table Generation, and the One Write Door.
 │       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       │   ├── 0001_domain_agnostic_ioc_and_process_sandboxing.md # ADR 0001: Domain-Agnostic Inversion of Control & Process Sandboxing
 │       │   ├── 0002_thread_safe_caching_sse_bus_and_vfs_barriers.md # ADR 0002: Thread-Safe Caching, SSE Event Bus, and Non-Blocking VFS Barriers
@@ -399,10 +422,61 @@ akasa/
         │   └── class TestIsTestModeAndSchemaMigrations(unittest.TestCase) # Verifies is_test_mode() flag sources and idempotent _schema_migrations column timestamps.
         ├── test_three_way_merge.py # Tests for the merge: one-sided and identical changes, edits to different and neighbouring lines, overlapping edits as conflicts that return...
         │   └── class TestThreeWayMerge(unittest.TestCase) # three_way_merge_text(base, disk, incoming) merges two edits of one base, or reports a conflict and loses nothing.
+        ├── test_vfs_identity.py    # File identity (links, case, dots, new files, unresolvable paths, containment) and the one write door (batch all-or-nothing, gate once over identities, protected by identity, per-call writes through the door).
+        │   ├── class TestFileIdentity(_Volume) # A URI's identity: links followed, dots and doubled slashes, new files in linked folders, unresolvable paths raise, containment.
+        │   ├── class TestCaseFolding(_Volume) # Case folded below the mount point of a case-insensitive volume (simulated through the probe hook on this host); unknown folds.
+        │   ├── class TestOneWriteDoor(_Volume) # A batch is written whole or not at all, its refusal names each refused path, and the gate runs once over every identity.
+        │   ├── class TestPerCallThroughTheDoor(_Volume) # save, delete, move and bulk pass the door; a link out of the volume is refused and the volume survives.
+        │   └── class TestProtectedByIdentity(_Volume) # The protected check by identity: a save's old file, a transaction's move, is_protected_vfs_target and a batch.
+        ├── test_vfs_mount_generation.py # The write door, rounds 6 to 8: the mount table's generation (moved after each change); lazy mounts; a pass located under one generation; mounts between check and commit; ties labelled with the URI's own volume; links out of subclass and wrapper volumes; the outside note read for its own URI only; walk; ctx.resolve_path takes no bare path, and with real_path=True a real path through path_identity; a mount that changes nothing; other workspaces' mounts never relocate a pass; a change undone within a pass relocates it.
+        │   ├── class TestTheMountTableHasAGeneration(_Generation) # Every change moves the generation; one pass sees a mount made meanwhile.
+        │   ├── class TestLazyMounts(_Generation) # A volume mounted on first use: its first write is written, its root never deleted; a batch's lazy mount judges its other paths.
+        │   ├── class TestMountsBetweenCheckAndCommit(_Generation) # A folder that became a root, a driver volume mounted after the check or after the recheck: nothing written.
+        │   ├── class TestTiesAndOwnVolumes(_Generation) # A tie labelled with the URI's own volume; own is scheme and volume; links out of subclass and wrapper volumes are outside_volume.
+        │   ├── class TestWalkAndRead(_Generation) # walk lists what no volume holds; a read of an absolute path needs the artifact flag.
+        │   ├── class TestAPassIsLocatedUnderOneGeneration(_Generation)
+        │   ├── class TestTheOutsideNoteIsForItsOwnPath(_Generation)
+        │   ├── class TestEveryMutationMovesTheGenerationAfterIt(_Generation)
+        │   ├── class TestAMountThatChangesNothing(_Generation)
+        │   ├── class TestOtherWorkspacesMountsDoNotRelocate(_Generation)
+        │   ├── class TestWalkAsksTheRouter(_Generation)
+        │   ├── class TestTheExtensionContextResolvesNoBarePath(_Generation)
+        │   ├── class TestAChangeUndoneWithinAPassIsSeen(_Generation)
+        │   ├── class TestAFlaggedRealPathTakesItsUrisRoute(_Generation)
+        │   └── class TestTheReadSideFlagIsNamedRealPath(_Generation)
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd
         │   └── class TestVfsResetDrain(unittest.TestCase) # reset_state() drains queued VFS writes first, so they land under the cwd they were queued for.
         ├── test_vfs_view.py        # The split changes no behaviour: merge-base keys (absolute and relative), the recorder, and what akasa.vfs re-exports and shares.
         │   └── class TestVfsViewSplit(unittest.TestCase) # The view answers as akasa.vfs did: same merge-base keys, same names reachable from akasa.vfs.
+        ├── test_vfs_write_door.py  # The write door, round 2: where an identity lives, volume roots, the order of the rules, protected folders, overlaps, transactions, the check carried to the commit, and the case probe.
+        │   ├── class TestWhereAnIdentityLives(_Door) # A URI and its real path give one located identity; outside every volume is said; neither entry point guesses; a link into another volume is that volume's file.
+        │   ├── class TestVolumeRoots(_Door) # A volume's root is never deleted or moved, in any spelling, through any write path; '..' never climbs; a folder holding a root is kept.
+        │   ├── class TestRuleOrder(_Door) # A path refused for what it names never reaches the handler; the gate runs before the handler, inside a transaction too.
+        │   ├── class TestProtectedFolders(_Door) # Deleting or moving a folder holding a protected file, or landing on a protected name, is not written unasked.
+        │   ├── class TestOverlaps(_Door) # A folder delete or move covering another operation's file is refused; one identity twice runs in order.
+        │   ├── class TestTransactions(_Door) # A one-write transaction raises on refusal; a single buffered move is carried out; a refusal while buffering writes nothing.
+        │   ├── class TestCheckedAtCommit(_Door) # A path that names another file at commit fails its ticket; a batch with one is not run at all.
+        │   └── class TestPathsAndProbe(_Door) # NUL refused; the case probe isn't fooled by hard links or listed twins and stops at the volume; NFC where folded; reset forgets.
+        ├── test_vfs_write_rules.py # The write door, round 3: no entry point guesses, the authorizer sees identities, links into driver volumes, move landings, the recheck before each operation, private keys, answers, overlaps, transaction proposals, spelling on disk.
+        │   ├── class TestNoEntryPointGuesses(_Rules) # The primitive is private and takes real absolute paths; an artifact path is never a URI; the door refuses bare paths.
+        │   ├── class TestTheAuthorizerSeesIdentities(_Rules) # authorize_vfs_write hands the authorizer identities and refuses a path with none.
+        │   ├── class TestLinksIntoOtherVolumes(_Rules) # A link into a volume with its own driver, or into another workspace's volume, is refused.
+        │   ├── class TestMoveLanding(_Rules) # A destination the batch writes into is a folder; the landing is worked out again at commit.
+        │   ├── class TestRecheckedBeforeEachOperation(_Rules) # Each operation is rechecked just before it runs: destinations, old files, moves, bulk items; private keys never reach the commit.
+        │   ├── class TestAnswersAndOverlaps(_Rules) # Answers name no real path; a moved folder's landing and a save's old file are covering paths; a folder as an old file is refused.
+        │   ├── class TestTransactionProposals(_Rules) # Protected changes are proposed only once the transaction passes; bulk and gate refusals; public batches; named refusals answered.
+        │   ├── class TestWhereIdentitiesLiveAndSpelling(_Rules) # The deepest nested volume; one spelling on disk for equal identities; disk checks read the real path.
+        │   ├── class TestNestedVolumesWithTheirOwnDriver(_Rules) # Round 4: a volume with its own driver is never reached through its parent's URI, with or without a link.
+        │   ├── class TestVolumeRootsAreCached(_Rules) # Round 4: root identities worked out once per mount table; the cache follows mounts and the case probe.
+        │   ├── class TestTheGateSeesWhereAMoveLands(_Rules) # Round 4: the authorizer gets a move's landing.
+        │   ├── class TestTheProbeStaysInsideItsVolume(_Rules) # Round 4: a volume's root is judged by a folder it holds, not its name in the parent filesystem.
+        │   ├── class TestNoGuessingLeft(_Rules) # Round 4: an empty scheme is refused; the public resolver reads no bare path.
+        │   ├── class TestRound4Transactions(_Rules) # Round 4: no handler refuses the transaction whole; an old file that is the saved file is not removed.
+        │   ├── class TestDriversThatExtendTheDefault(_Rules) # Round 5: a driver extending or delegating to the default serves its own volume; nested still refused; the tie rule.
+        │   ├── class TestTheRootsCacheFollowsLinks(_Rules) # Round 5: a re-pointed mount link or parent link is seen; a cleared cache still answers.
+        │   ├── class TestTheReadSideStopsGuessing(_Rules) # Round 5: read and walk take no bare path; walk lists nothing in a driver volume.
+        │   ├── class TestRound5Probes(_Rules) # Round 5: folded holder match; the inside probe never follows a link.
+        │   └── class TestRootsSnapshots(_Rules) # Round 5: the cache key is the real path, not only the inode.
         ├── test_vfs_write_tickets.py # Tests for write tickets (#94): failed saves, deletes, moves and bulk operations are reported by their tickets and no longer served; a barrie...
         │   ├── class TestTicketsReportFailedWrites(_Sandbox) # KEEP
         │   ├── class TestTicketsReviewRound(_Sandbox) # Tests verifying fixes from the first blind review of the write-tickets mechanism (pc48 x4 to x6).

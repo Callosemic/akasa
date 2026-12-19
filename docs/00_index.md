@@ -24,6 +24,7 @@ This directory contains the core architectural specifications, integration contr
 * **[ADR 0016: Immediate-Job Cancellation, Job-Owned Scratch Confinement, Streaming Process Output, and Ring 4 Settings Extraction](./adrs/0016_immediate_job_cancellation_scratch_confinement_and_streaming_output.md)**
 * **[ADR 0017: Origins and Authority](./adrs/0017_origins_and_authority.md)**
 * **[ADR 0018: Write Tickets and Write Outcomes](./adrs/0018_write_tickets_and_write_outcomes.md)**
+* **[ADR 0019: File Identity, Mount-Table Generation, and the One Write Door](./adrs/0019_file_identity_one_write_door_and_mount_generation.md)**
 
 ### Superseded Records
 * **[ADR 0003: OpenAPI Reflection, DAG Step Orchestration, and System Error Hooks](./adrs/superseded/0003_openapi_reflection_dag_orchestration_and_error_hooks.md)** *(Superseded by ADR 0010)*

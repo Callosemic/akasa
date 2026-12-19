@@ -21,6 +21,7 @@ import akasa.http_answers as akasa_http_answers
 import akasa.settings as akasa_settings
 import akasa.state as akasa_state
 import akasa.vfs as akasa_vfs
+import akasa.vfs_guard as akasa_vfs_guard
 import akasa.vfs_view as akasa_vfs_view
 import akasa.vfs_ancestors as akasa_vfs_ancestors
 import akasa.vfs_tickets as akasa_vfs_tickets
@@ -201,26 +202,27 @@ class TestTicketsReviewRound(_Sandbox):
         self.assertEqual((self.root / "alpha" / "after.txt").read_text(encoding="utf-8"), "written")
         system_error.assert_not_called()
 
-    def test_a_save_whose_path_does_not_resolve_is_reported_by_its_ticket(self):
+    def test_a_save_whose_path_does_not_resolve_is_refused_with_no_ticket(self):
         """Fails: a write staged with no resolved path gets ticket 0, which the failure record ignores, so the barrier
-        passes a save that never happened (and the worker reports a system error)."""
+        passes a save that never happened (and the worker reports a system error). Since file identity (0.16) a path
+        that doesn't resolve when the write is asked for is refused then, not queued to fail later."""
         resolver = _unresolvable("ghost.json", akasa_vfs._resolve_physical_path)
         with patch.object(akasa_vfs, "_resolve_physical_path", side_effect=resolver), \
                 patch.object(hooks, "emit_system_error") as system_error:
-            ticket = self._ticket(execute_vfs_save("default", "/nowhere/ghost.json", "{}", data={"is_absolute_artifact": True}))
-            self.assertTrue(ticket, "a queued write always has a ticket")
-            with self.assertRaises(akasa_vfs.VFSWriteError):
-                sync_vfs_barrier("default", seqs=[ticket])
+            body = execute_vfs_save("default", "/nowhere/ghost.json", "{}", data={"is_absolute_artifact": True})
+            self.assertEqual(body["status"], "error", body)
+            self.assertNotIn("ticket", body)
+            sync_vfs_barrier("default")
         system_error.assert_not_called()
 
-    def test_a_delete_whose_path_does_not_resolve_is_reported_by_its_ticket(self):
-        """Fails: the delete gets ticket 0, and the worker logs a deletion it never made instead of failing."""
+    def test_a_delete_whose_path_does_not_resolve_is_refused_with_no_ticket(self):
+        """Fails: the delete gets ticket 0, and the worker logs a deletion it never made instead of failing. Since file
+        identity (0.16) it is refused when asked for (400), with no ticket."""
         resolver = _unresolvable("gone.txt", akasa_vfs._resolve_physical_path)
         with patch.object(akasa_vfs, "_resolve_physical_path", side_effect=resolver):
-            ticket = self._ticket(execute_vfs_delete("default", "vfs://alpha/gone.txt"))
-            self.assertTrue(ticket, "a queued write always has a ticket")
-            with self.assertRaises(akasa_vfs.VFSWriteError):
-                sync_vfs_barrier("default", seqs=[ticket])
+            body, status = execute_vfs_delete("default", "vfs://alpha/gone.txt")
+        self.assertEqual((status, body["status"]), (400, "error"), body)
+        self.assertNotIn("ticket", body)
 
     def test_a_failed_move_keeps_the_sources_merge_bases(self):
         """Fails: the move hands the source's merge bases to the destination before the move is tried, so after a
@@ -421,14 +423,15 @@ class TestTicketsReviewRound2(_Sandbox):
         self.assertEqual((self.root / "alpha" / "real.txt").read_text(encoding="utf-8"), "yes")
 
     def test_a_move_whose_destination_does_not_resolve_says_so(self):
-        """Fails: the skip message says the source is missing when only the destination failed to resolve."""
+        """Fails: the skip message says the source is missing when only the destination failed to resolve. Since file
+        identity (0.16) the move is refused when asked for, naming the destination alone."""
         (self.root / "alpha" / "here.txt").write_text("x", encoding="utf-8")
         resolver = _unresolvable("nowhere.txt", akasa_vfs._resolve_physical_path)
         with patch.object(akasa_vfs, "_resolve_physical_path", side_effect=resolver):
-            ticket = self._ticket(execute_vfs_move("default", "vfs://alpha/here.txt", "vfs://alpha/nowhere.txt"))
-            with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
-                sync_vfs_barrier("default", seqs=[ticket])
-        self.assertIn("destination", caught.exception.failures[0]["error"])
+            body, status = execute_vfs_move("default", "vfs://alpha/here.txt", "vfs://alpha/nowhere.txt")
+        self.assertEqual(status, 400, body)
+        self.assertEqual([r["filepath"] for r in body["refused"]], ["vfs://alpha/nowhere.txt"])
+        self.assertEqual((self.root / "alpha" / "here.txt").read_text(encoding="utf-8"), "x")
 
     def test_a_move_stages_both_paths_under_its_ticket(self):
         """Fails: the source is staged under one sequence number and the destination under the next, so a write to the
@@ -889,8 +892,9 @@ class TestTicketsReviewRound4c(_Sandbox):
         self._peer_file("same.txt")
         vfs = VFSTransaction("default")
         self.assertEqual(vfs.save("WS://default/vfs/same.txt", "peer").get("status"), "error")
-        with VFSTransaction("default") as tx:
-            self.assertEqual(tx.save("ws://default/vfs/same.txt", "other").get("status"), "error")
+        with self.assertRaises(akasa_vfs.VFSBatchRefused):  # since 0.16 a refusal inside a transaction ends it, nothing written
+            with VFSTransaction("default") as tx:
+                tx.save("ws://default/vfs/same.txt", "other")
 
     def test_a_context_save_to_a_protected_file_always_asks_the_handler(self):
         """Fails: ctx.vfs.save answers 'unchanged' for a protected file whose disk already holds the content, without
@@ -959,7 +963,7 @@ class TestTicketsReviewRound5(_Sandbox):
             answer = VFSTransaction("default").save("vfs://alpha/known.txt", "guess")
         self.assertEqual(answer.get("status"), "error", answer)
         refuse = lambda *paths: (_ for _ in ()).throw(akasa_context.AuthorityRefusal("may not write"))
-        with patch.object(akasa_vfs, "_authorize_write", side_effect=refuse):
+        with patch.object(akasa_vfs_guard, "_authorize_write", side_effect=refuse):  # the door's gate (0.16)
             with self.assertRaises(akasa_context.AuthorityRefusal):
                 VFSTransaction("default").save("vfs://alpha/known.txt", "guess")
 
@@ -1060,12 +1064,12 @@ class TestTicketsReviewRound5(_Sandbox):
     def test_a_transaction_refuses_ws_deletes_and_moves_at_once(self):
         """Fails: inside a transaction a ws:// delete or move is buffered (and dropped at the end) instead of refused
         like a ws:// save."""
-        with VFSTransaction("default") as tx:
-            gone = tx.delete("WS://default/vfs/peer.txt")
-            moved = tx.move("vfs://alpha/a.txt", " ws://default/vfs/peer.txt")
-        for answer in (gone, moved):
-            body = answer[0] if isinstance(answer, tuple) else answer
-            self.assertEqual(body.get("status"), "error", body)
+        for step in (lambda tx: tx.delete("WS://default/vfs/peer.txt"),  # since 0.16 the refusal ends the transaction
+                     lambda tx: tx.move("vfs://alpha/a.txt", " ws://default/vfs/peer.txt")):
+            with self.assertRaises(akasa_vfs.VFSBatchRefused) as caught:
+                with VFSTransaction("default") as tx:
+                    step(tx)
+            self.assertEqual(caught.exception.refused[0]["kind"], "read_only")
 
 
 class TestTicketsReviewRound5b(_Sandbox):
@@ -1107,10 +1111,9 @@ class TestTicketsReviewRound5b(_Sandbox):
         akasa_vfs.set_protected_write_handler(lambda request: ({"status": "pending", "status_code": 200}, 409))
         body, _status = execute_vfs_bulk("default", [{"action": "save", "filepath": "vfs://alpha/held.json", "content": "x"}])
         self.assertEqual(body["protected"][0]["status_code"], 409)
-        with VFSTransaction("default") as tx:  # the in-transaction bulk path hands protected items over at once
-            answer = tx.bulk([{"action": "save", "filepath": "vfs://alpha/held.json", "content": "x"}])
-        answer_body = answer[0] if isinstance(answer, tuple) else answer
-        self.assertEqual(answer_body["protected"][0]["status_code"], 409)
+        with VFSTransaction("default") as tx:  # since 0.16 the in-transaction bulk path hands protected items over at commit
+            tx.bulk([{"action": "save", "filepath": "vfs://alpha/held.json", "content": "x"}])
+        self.assertEqual(tx.protected[0]["status_code"], 409)
 
     def test_a_body_alone_gives_its_own_code(self):
         """Fails on round 5b (Fable recheck): a handler answering with a body alone was given 202 as its code, so the

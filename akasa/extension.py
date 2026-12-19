@@ -26,7 +26,7 @@ from akasa.context import (
 from akasa.events import sse_bus
 from akasa.hooks import hooks
 from akasa.db import get_connection, register_schema
-from akasa.vfs import VFSTransaction, _resolve_physical_path, sync_vfs_barrier as _vfs_sync_barrier
+from akasa.vfs import UnresolvablePath, VFSTransaction, names_a_file, path_identity, resolve_physical_path, sync_vfs_barrier as _vfs_sync_barrier
 from akasa.state import (
     load_config,
     get_workspace_physics,
@@ -630,9 +630,19 @@ class ExtensionContext:
             self._exec_manager = ProcessManager(self.workspace_id)
         return self._exec_manager
 
-    def resolve_path(self, filepath):
-        """Safely anchors a relative path to the physical workspace bounds."""
-        return _resolve_physical_path(filepath, self.workspace_id)
+    def resolve_path(self, filepath, *, real_path=False):
+        """The host path a canonical URI ('scheme://volume/path') names, through akasa.vfs.resolve_physical_path. With
+        real_path, a real absolute path is taken too, by the one entry point: path_identity gives its canonical URI in
+        the workspace's volumes, and that URI is resolved the same way, so a real path and its URI answer alike and a
+        volume's own driver decides. None for anything else (a bare or relative path, an empty scheme, a real path
+        outside every volume): nothing is guessed at, or re-anchored. Read side only; the write side's
+        is_absolute_artifact (the artifact rule) is a different thing."""
+        if real_path and not names_a_file(filepath):
+            try:
+                filepath = path_identity(filepath, self.workspace_id).uri
+            except UnresolvablePath:
+                return None
+        return resolve_physical_path(filepath, self.workspace_id) if filepath else None
 
     def find_path_candidates(self, query_path, **kwargs):
         """Opt-in candidate discovery for path disambiguation."""

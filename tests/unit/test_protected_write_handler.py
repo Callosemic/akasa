@@ -22,6 +22,7 @@ from akasa.vfs import (
 )
 
 ABSOLUTE = {"is_absolute_artifact": True}
+HOST_URI = "vfs://host/hostpkg/launcher.py"  # the protected file, through a volume mounted on the control folder
 
 
 class TestProtectedWriteHandler(unittest.TestCase):
@@ -44,6 +45,8 @@ class TestProtectedWriteHandler(unittest.TestCase):
         self.target = self.control_dir / "hostpkg" / "launcher.py"
         self.target.parent.mkdir(parents=True)
         self.target.write_text("ORIGINAL = True\n", encoding="utf-8")
+        akasa_vfs.mount_volume("default", "vfs", "host", self.control_dir.as_posix())
+        self.addCleanup(akasa_vfs._MOUNT_TABLE.pop, ("default", "vfs", "host"), None)
         self.requests = []
 
     def tearDown(self):
@@ -66,8 +69,8 @@ class TestProtectedWriteHandler(unittest.TestCase):
 
     def test_without_a_handler_every_mutation_is_refused(self):
         self.assertEqual(execute_vfs_save("default", self.target.as_posix(), "X = 1\n", ABSOLUTE)["status"], "error")
-        self.assertEqual(execute_vfs_delete("default", self.target.as_posix())[1], 403)
-        self.assertEqual(execute_vfs_move("default", self.target.as_posix(), "/elsewhere.py")[1], 403)
+        self.assertEqual(execute_vfs_delete("default", HOST_URI)[1], 403)  # delete and move take URIs (0.16: a path
+        self.assertEqual(execute_vfs_move("default", HOST_URI, "vfs://host/elsewhere.py")[1], 403)  # with no identity is refused first)
         self.assertEqual(self._content(), "ORIGINAL = True\n")
 
     def test_the_handler_gets_the_mutation_and_its_answer_is_returned(self):
@@ -78,7 +81,7 @@ class TestProtectedWriteHandler(unittest.TestCase):
         request = self.requests[0]
         self.assertEqual((request["action"], request["content"], request["origin"]), ("save", "X = 1\n", "ui"))
         self.assertEqual(request["filepath"], self.target.as_posix())
-        self.assertEqual(execute_vfs_delete("default", self.target.as_posix())[0]["change_id"], "c2")
+        self.assertEqual(execute_vfs_delete("default", HOST_URI)[0]["change_id"], "c2")
         self.assertEqual(self.requests[1]["action"], "delete")
         self.assertEqual(self._content(), "ORIGINAL = True\n")
 
@@ -111,16 +114,19 @@ class TestProtectedWriteHandler(unittest.TestCase):
         self.assertEqual(body["status"], "error")
         self.assertNotEqual(status, 202)
 
-    def test_a_transaction_hands_protected_mutations_over_at_once(self):
+    def test_a_transaction_hands_protected_mutations_over_once_it_commits(self):
+        """Since 0.16 a transaction holds its protected changes until its writes pass (a refused one proposes nothing);
+        the handler's answers are then in `protected`, in order."""
         set_protected_write_handler(self._hold)
         other = self.control_dir / "hostpkg" / "notes.txt"
         with akasa_vfs.VFSTransaction("default") as vfs:
-            body = vfs.save(self.target.as_posix(), "X = 3\n", ABSOLUTE)
-            self.assertEqual(body["change_id"], "c1", "the caller sees the handler's answer, not 'buffered'")
-            self.assertEqual(vfs.delete(self.target.as_posix(), ABSOLUTE)[0]["change_id"], "c2")
-            self.assertEqual(vfs.move(self.target.as_posix(), (self.control_dir / "moved.py").as_posix(), ABSOLUTE)[0]["change_id"], "c3")
+            self.assertEqual(vfs.save(self.target.as_posix(), "X = 3\n", ABSOLUTE)["status"], "buffered")
+            self.assertEqual(vfs.delete(self.target.as_posix(), ABSOLUTE)[0]["status"], "buffered")
+            self.assertEqual(vfs.move(self.target.as_posix(), (self.control_dir / "moved.py").as_posix(), ABSOLUTE)[0]["status"], "buffered")
             self.assertEqual(vfs.save(other.as_posix(), "fine\n", ABSOLUTE)["status"], "buffered")
+            self.assertEqual(self.requests, [])
         self.assertEqual([r["action"] for r in self.requests], ["save", "delete", "move"])
+        self.assertEqual([p["change_id"] for p in vfs.protected], ["c1", "c2", "c3"])
         self.assertEqual(self._content(), "ORIGINAL = True\n")
         self.assertEqual(other.read_text(encoding="utf-8"), "fine\n")
 
