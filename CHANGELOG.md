@@ -23,6 +23,15 @@
 - **vfs**: Protected volumes and folders
   ([`1d9a314`](https://github.com/Callosemic/akasa/commit/1d9a3147c6a4cc134e10dab65cc68b968f75f9aa))
 
+### Breaking Changes
+
+- **leases**: `resume_job` returns False for a row that isn't paused.
+
+- **kernel**: `set_vfs_write_authorizer` receives `FileIdentity` instances once per write or batch;
+  bare and empty-scheme paths are refused across VFS entry points and `ctx.resolve_path`, which
+  takes keyword-only `real_path`; `VFSTransaction` raises `VFSBatchRefused` on refusal and defers
+  protected writes until commit.
+
 
 ## v0.15.2 (2026-12-17)
 
