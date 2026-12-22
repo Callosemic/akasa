@@ -7,6 +7,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import TypedDict, Optional, List, Dict, Any, Union, Callable
 from akasa.context import resolve_active_tenant, execution_frame, get_current_origin, get_current_baggage, set_missing_origin_reporter
+from akasa.leases import end_hold, hold_for_work, set_lease_announcer, set_overrun_reporter, LEASES_KEY
 from akasa.events import sse_bus
 
 # --- EVENT BUS PAYLOAD CONTRACTS ---
@@ -64,6 +65,12 @@ class HookPayload_SystemError(TypedDict, total=False):
     message: str
     traceback: str
     payload: str
+class HookPayload_LeaseEnded(TypedDict, total=False):  # ADR 0020: once per ended instance, as system, carrying no lease
+    workspace_id: Optional[str]
+    lease_id: str
+    name: str
+    reason: str  # 'lapsed' or 'released'
+    ended_at: float  # wall-clock seconds: when the end happened, which can be before it was found
 
 _event_thread_local = threading.local()
 class HookRegistry:
@@ -303,8 +310,8 @@ class HookRegistry:
             release.set()
     def emit_system_error(self, **kwargs):
         """Reports an error as the host's own upkeep ('system'), whatever frame the failure happened in (or none)."""
-        with execution_frame(workspace_id=kwargs.get("workspace_id"), origin="system"):
-            self.emit_background('system_error', **kwargs)
+        with execution_frame(workspace_id=kwargs.get("workspace_id"), origin="system", baggage={LEASES_KEY: []}):
+            self.emit_background('system_error', **kwargs)  # no lease waits on an error report
 
     def emit_background(self, event_name, *args, **kwargs):
         """Dispatches long-running hooks to a background thread to prevent blocking."""
@@ -315,8 +322,22 @@ class HookRegistry:
         that order. Each emission is (kwargs, origin, baggage): its hooks run under that origin and baggage."""
         self._submit_background(event_name, [((), kwargs, origin, baggage) for kwargs, origin, baggage in emissions])
 
+    def _emit_kernel_notice(self, event_name, kwargs):
+        """Dispatches one emission as the host's upkeep ('system', carrying no lease) to the workspace it names, without
+        asking the host's workspace router: for the kernel's own notices, which must not wait on host code."""
+        self._submit_background(event_name, [((), kwargs, "system", {LEASES_KEY: []}, False)])
+
     def _submit_background(self, event_name, emissions):
-        runners = [r for r in (self._background_runner(event_name, *e) for e in emissions) if r is not None]
+        runners = []
+        try:
+            for emission in emissions:
+                run = self._background_runner(event_name, *emission)
+                if run is not None:
+                    runners.append(run)
+        except BaseException:
+            for run in runners:  # the lease holds already taken end with the emissions that won't run
+                end_hold(run.lease_hold)
+            raise
         if not runners:
             return
 
@@ -325,6 +346,8 @@ class HookRegistry:
                 for run in runners:
                     run()
             finally:
+                for run in runners:  # every emission's lease hold ends, whether or not its hooks ran
+                    end_hold(run.lease_hold)
                 if self._thread_cleanup_fn is not None:
                     self._thread_cleanup_fn()
 
@@ -333,7 +356,7 @@ class HookRegistry:
         except RuntimeError:
             threading.Thread(target=_run_all, daemon=True).start()
 
-    def _background_runner(self, event_name, args, kwargs, emitter_origin, emitter_baggage):
+    def _background_runner(self, event_name, args, kwargs, emitter_origin, emitter_baggage, routed=True):
         """Prepares one background emission; None when no hook listens. Hooks keep the emitter's origin and baggage."""
         if event_name == 'config_mutated':
             self.clear_auth_cache(kwargs.get('workspace_id'))
@@ -343,7 +366,8 @@ class HookRegistry:
         with self._lock:
             if not self._hooks.get(event_name, []):
                 return None
-        workspace_ids = self._resolve_target_workspaces(event_name, kwargs)
+        workspace_ids = (self._resolve_target_workspaces(event_name, kwargs) if routed
+                         else {kwargs.get("workspace_id") or resolve_active_tenant("default")})
 
         def _run_hooks():
             for wid in workspace_ids:
@@ -365,10 +389,46 @@ class HookRegistry:
                             except Exception:
                                 pass
 
+        _run_hooks.lease_hold = hold_for_work(  # the leases it carries can't lapse until it ends (ADR 0020)
+            emitter_baggage, "hook", f"background hook '{event_name}'")
         return _run_hooks
 
 # The Singleton Event Bus
 hooks = HookRegistry()
+
+
+def _announce_lease_end(**ended):
+    """Announces an ended lease (ADR 0020) as the host's upkeep, whichever execution context found the end. An announcement that
+    can't be queued is reported, never raised into the call that ended the lease."""
+    try:
+        hooks._emit_kernel_notice("lease_ended", ended)
+    except Exception as e:
+        try:
+            hooks.emit_system_error(source="Leases", error_type=type(e).__name__, message=(
+                f"The end of lease '{ended.get('lease_id')}' ({ended.get('reason')}) couldn't be announced: {e}"),
+                traceback=traceback.format_exc(), payload=json.dumps(ended, default=str),
+                workspace_id=ended.get("workspace_id"))
+        except Exception:
+            pass  # nowhere left to report it; the lease has ended all the same
+
+
+set_lease_announcer(_announce_lease_end)
+
+
+def _report_overrun(what, kind, deadline, lease_ids, workspace_id, outcome):
+    """Reports a run that held a lease past its deadline (ADR 0020), as the host's upkeep: queued, never routed on
+    the caller's thread, never raised into the lease call."""
+    try:
+        hooks._emit_kernel_notice("system_error", {
+            "source": "Leases", "error_type": "RunPastDeadline", "workspace_id": workspace_id, "traceback": "",
+            "message": (f"The {what} ran past its {deadline:g} s deadline, so it counts as failed and no longer "
+                        f"holds lease(s) {', '.join(lease_ids)}: {outcome}"),
+            "payload": json.dumps({"lease_ids": lease_ids, "kind": kind})})
+    except Exception:
+        pass  # nowhere left to report it; the hold has ended all the same
+
+
+set_overrun_reporter(_report_overrun)
 
 
 def _report_missing_origin(call_site: str, message: str) -> None:

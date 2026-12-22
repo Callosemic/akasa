@@ -22,6 +22,7 @@ KERNEL_RING_MAP = {
     "origins": 0,
     "events": 1,
     "hooks": 1,
+    "leases": 1,
     "db": 2,
     "vfs": 2,
     "vfs_guard": 2,

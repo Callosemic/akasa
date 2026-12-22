@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Optional, Dict, Iterable, List, Tuple, Any
 from akasa.context import is_subpath, atomic_write_text, get_current_origin, get_current_baggage, execution_frame
 from akasa.hooks import hooks
+from akasa.leases import end_holds_in, hold_for_work
 from akasa.db import get_connection, _get_tenant_control_dir as get_tenant_control_dir, _get_all_workspace_ids as get_all_workspace_ids
 from akasa.uri import AkasaURI
 from akasa.merge import three_way_merge_text
@@ -177,9 +178,8 @@ _VFS_WORKER_THREAD = None
 _VFS_SHUTDOWN_SIGNAL = threading.Event()
 def _enqueue_vfs_write(workspace_id, filepath, content, data) -> None:
     """Queues a write for the commit thread with the writer's origin and baggage, so the hooks reacting to it run under them."""
-    data = dict(data or {})
-    data["_origin"] = get_current_origin()
-    data["_baggage"] = get_current_baggage()
+    data = {**(data or {}), "_origin": get_current_origin(), "_baggage": get_current_baggage()}
+    data["_lease_hold"] = hold_for_work(data["_baggage"], "write", f"queued write of {filepath}")  # ADR 0020
     _ensure_vfs_worker_alive()
     _VFS_WRITE_QUEUE.put((workspace_id, filepath, content, data))
 
@@ -328,6 +328,7 @@ def _vfs_commit_worker():
         if _VFS_SHUTDOWN_SIGNAL.is_set() and _VFS_WRITE_QUEUE.empty():
             break
         try:
+            batch = []  # each pass's own: its writes hold their writers' leases (ADR 0020) until it is done with them
             first_task = _VFS_WRITE_QUEUE.get(timeout=1.0)
             if first_task is None:
                 _VFS_WRITE_QUEUE.task_done()
@@ -436,6 +437,7 @@ def _vfs_commit_worker():
                     except Exception as emit_err:
                         print(f"❌ [VFS Pipeline] vfs_mutated emission failed for workspace {ws_id}: {emit_err}")
 
+            end_holds_in(task[3] for task in batch)  # after vfs_mutated is queued (it holds too), before barriers
             for b_ev in barriers_to_release:
                 b_ev.set()
 
@@ -443,6 +445,8 @@ def _vfs_commit_worker():
                 _VFS_WRITE_QUEUE.task_done()
         except queue.Empty:
             continue
+        finally:
+            end_holds_in(task[3] for task in batch)  # a batch that died part-way still lets go of its writers' leases
 
 @hooks.on('system_boot')
 def start_vfs_pipeline(**kwargs):

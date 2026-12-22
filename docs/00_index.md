@@ -25,6 +25,7 @@ This directory contains the core architectural specifications, integration contr
 * **[ADR 0017: Origins and Authority](./adrs/0017_origins_and_authority.md)**
 * **[ADR 0018: Write Tickets and Write Outcomes](./adrs/0018_write_tickets_and_write_outcomes.md)**
 * **[ADR 0019: File Identity, Mount-Table Generation, and the One Write Door](./adrs/0019_file_identity_one_write_door_and_mount_generation.md)**
+* **[ADR 0020: Leases](./adrs/0020_leases.md)**
 
 ### Superseded Records
 * **[ADR 0003: OpenAPI Reflection, DAG Step Orchestration, and System Error Hooks](./adrs/superseded/0003_openapi_reflection_dag_orchestration_and_error_hooks.md)** *(Superseded by ADR 0010)*

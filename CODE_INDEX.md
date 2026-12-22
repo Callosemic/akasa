@@ -123,7 +123,7 @@ akasa/
 │   │   ├── def get_registered_capabilities() # Returns a shallow copy of the global transport-agnostic capability registry.
 │   │   ├── def is_machine_callable(cap_id, method) # The one answer to 'may a machine call this?' (Layer 1). With no method: whether any method is machine-callable.
 │   │   ├── class DatabaseWrapper   # Lightweight ORM/CRUD wrapper for centralized SQLite access.
-│   │   ├── class ExtensionContext  # Pre-scoped context object injected into all SDK routes.
+│   │   ├── class ExtensionContext  # Pre-scoped context object for SDK routes providing workspace-keyed access to storage, orchestration, and VFS.
 │   │   └── class AkasaExtension    # Agnostic Blueprint wrapper enforcing tenant isolation, API routing, authorization, and SQLite schema migrations.
 │   ├── hooks.py                    # Priority event bus (HookRegistry) and authorization engine
 │   │   ├── class HookPayload_MutateWorkspaceConfig(TypedDict) # Payload for mutate_workspace_config hook.
@@ -137,9 +137,32 @@ akasa/
 │   │   ├── class HookPayload_PreFileSave(TypedDict) # Payload emitted immediately before physical VFS disk mutation.
 │   │   ├── class HookPayload_JobBatonPassed(TypedDict) # Telemetry payload emitted during background worker step transitions.
 │   │   ├── class HookPayload_SystemError(TypedDict) # System-wide error telemetry payload for unhandled exceptions.
+│   │   ├── class HookPayload_LeaseEnded(TypedDict)
 │   │   └── class HookRegistry      # The central Event Bus for the Akasa Micro-Kernel; background hooks run with the emitter's origin.
 │   ├── http_answers.py             # New (ring 4): write_failure_answer, the one HTTP answer for a write that didn't land on every route (held 202, refused 403 including an auth...
 │   │   └── def write_failure_answer(exc) # Returns the (body, status) for a request write that failed, was held, or was refused.
+│   ├── leases.py                   # Generic leases (ADR 0020): taken by name in a workspace, renewed only by activity, lapsing after an idle timeout or released; each taking an...
+│   │   ├── class LeaseError(ValueError) # A lease call with a name, workspace, timeout, deadline or id akasa can't use.
+│   │   ├── def is_lease_id(value)  # Whether `value` is shaped like a lease instance's id: '<workspace>/<name>#<instance>'.
+│   │   ├── def acquire_lease(name) # Returns the id of the name's live instance in the workspace, renewed with the new timeout (and taken back, if it was released); when the nam...
+│   │   ├── def renew_lease(lease_id) # Records activity on a live instance (its idle clock starts again).
+│   │   ├── def release_lease(lease_id) # The host is done with the instance.
+│   │   ├── def lease_is_live(lease_id) # Whether the instance is live: renewed within its idle timeout, or held by a run within its deadline, and not ended.
+│   │   ├── def lease_info(lease_id) # A live instance's workspace, name, idle timeout, seconds idle, whether it was released, and how many runs hold it by kind ('job', 'hook', 'w...
+│   │   ├── def sweep_leases(workspace_id) # Ends every instance (of one workspace, or all) whose time is up, ends the holds past their deadlines, announces and reports each, and return...
+│   │   ├── class carry_lease       # Runs the block under the instance (added to the execution context's baggage, beside any it already carries), so the work started there carri...
+│   │   ├── def current_leases()    # The ids of the lease instances the active execution context's work runs under.
+│   │   ├── def leases_in(baggage)  # The lease ids an execution context's baggage carries (an empty tuple for anything malformed).
+│   │   ├── def without_leases(baggage) # The baggage with its leases taken out: for work that runs as no one (a recurring job).
+│   │   ├── def lease_clock()       # The clock lease times are kept on (monotonic seconds): for a run's owner that counts down a deadline.
+│   │   ├── def hold_for_work(baggage, kind, what) # For whoever queues work (the event bus, the VFS write queue, the workers): one run holds the live instances its baggage carries until `end_h...
+│   │   ├── def held_by(token)      # The live instances a hold still holds: none once its run has ended, it was found past its deadline, or all its instances were ended by force...
+│   │   ├── def end_hold(token)     # The run is over, however it ended.
+│   │   ├── def end_holds_in(payloads) # For a queue whose payloads each carry their hold under '_lease_hold' (the VFS write queue): ends each payload's hold, once, taking it out of...
+│   │   ├── def set_lease_announcer(announcer) # DI Interface: the event bus (Ring 1) registers how an ended instance is announced: called with lease_id, name, reason, workspace_id and ende...
+│   │   ├── def set_overrun_reporter(reporter) # DI Interface: the event bus (Ring 1) registers how a run past its deadline is reported: called with what (the run), kind, deadline (seconds)...
+│   │   ├── def report_overrun(what, kind, deadline, lease_ids, ...) # Reports a run that held leases past its deadline, once to each workspace whose lease it held.
+│   │   └── def reset()             # Forgets every instance and hold (test isolation and a reset of the host's state).
 │   ├── merge.py                    # The three-way text merge, rewritten as one algorithm that also exists line for line in sutram's JavaScript (issue #18).
 │   │   └── def three_way_merge_text(base_text, disk_text, incoming_text) # Deterministic 3-Way Text Merger (Base -> Disk vs. Base -> Incoming).
 │   ├── origins.py                  # New: the origin vocabulary (classes, permission table, MissingOriginError) moved out of context.py, which re-exports it.
@@ -165,7 +188,7 @@ akasa/
 │   │   ├── def register_secret_file_name() # Names a file the host keeps secrets in, so writing, moving or deleting it in a control directory needs write_secret.
 │   │   ├── def register_configuration_files() # DI Interface: Adds JSON file names whose writes are configuration (people and 'system' only).
 │   │   ├── def resolve_global_key_path(control_dir_name) # Returns the global master_key.txt path, isolating test sandboxes from mutating Path.home().
-│   │   ├── def config_write_permission_for(filepath) # The permission a write to filepath needs: 'write_secret', 'write_configuration', or None for any other file.
+│   │   ├── def config_write_permission_for(filepath) # Determines required permissions ('write_secret' or 'write_configuration') based on file location and metadata.
 │   │   ├── def require_config_write_permission() # Raises PermissionError when the active origin may not write (save, move or delete) one of these files.
 │   │   ├── def config_read_permission_for(filepath) # The permission a read of filepath needs: 'read_git' for a path git keeps its settings, history and hooks in (_is_git_configuration: anything...
 │   │   ├── def require_config_read_permission() # Raises PermissionError when the active origin may not read one of these files.
@@ -209,7 +232,7 @@ akasa/
 │   ├── utils.py                    # Ring 2: Unified compatibility facade re-exporting Ring 0 (context) and Ring 2 (state)
 │   ├── vfs.py                      # Ring 2: Virtual File System, the one write door, and async write queue (re-exports vfs_router's, vfs_guard's and vfs_identity's names)
 │   │   ├── def drain_write_queue(timeout) # Blocks until every queued VFS write has reached disk; on failure, logs and returns (test-harness use).
-│   │   ├── def reset()             # Drains the async write queue, then purges the VFS read cache, pending write overlay, and ancestor ring buffer for isolated test harnesses.
+│   │   ├── def reset()             # Resets the VFS state by draining the write queue and purging caches for clean test execution.
 │   │   ├── def compute_vfs_sha256(text) # Computes deterministic SHA-256 hash of file content for causal receipts.
 │   │   ├── def record_vfs_ancestor(workspace_id, filepath_or_resolved, text, text_hash) # Records file revision in the in-memory ancestor ring buffer.
 │   │   ├── def lookup_vfs_ancestor(workspace_id, filepath_or_resolved, base_hash, fallback_base_content) # Retrieves historical file content from ancestor cache by hash.
@@ -294,7 +317,6 @@ akasa/
 │       │   ├── def validate_dag_chain_kwargs(steps, kwargs) # Validates shared pipeline kwargs across all steps in a DAG chain.
 │       │   ├── def start_dag_chain(steps, workspace_id, on_complete_hook, job_category, **kwargs) # Parallel-capable DAG Chain Coordinator.
 │       │   ├── def run_parallel(fn, items, max_workers) # Executes `fn(item)` across `items` using the shared bounded Akasa I/O ThreadPoolExecutor with contextvars propagation and deterministically closes thread-local SQLite co...
-│       │   ├── def wait_for_jobs(workspace_id, prefix, job_id, timeout) # Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses.
 │       │   ├── def register_callback(ext_name, callback_name, func, raw_func) # Extensions register their background functions here to be triggered by the Metronome.
 │       │   ├── def submit_job(job_id, ext_name, callback_name, interval_ms, ...) # Schedules a recurring background task in the SQLite Ledger.
 │       │   ├── def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, ...) # Schedules a one-time delayed task.
@@ -309,7 +331,33 @@ akasa/
 │       │   ├── def get_active_pipeline_modules(workspace_id) # Fast, single-query helper returning active_modules, pending_modules, and is_pipeline_active without scanning vfs_event_log or firing manifes...
 │       │   ├── def reset()         # Quiesces background workers, resets process state, and clears workspace schema watermarks.
 │       │   ├── def start_workers(**kwargs) # Starts the Metronome scheduler loop and worker thread pools.
-│       │   └── def stop_workers(**kwargs) # Stops the Metronome loop and terminates worker thread pools.
+│       │   └── def stop_workers(**kwargs) # Stops the Metronome loop, terminates worker thread pools, and requeues pending jobs on shutdown.
+│       ├── job_leases.py           # How jobs hold leases (ADR 0020): a run holds its submitter's lease instances from queue to thread end under a deadline; coalesced submission...
+│       │   ├── def job_baggage(deferred) # The baggage a job records from its submitter's execution context.
+│       │   ├── def run_deadline_seconds(run_deadline) # A job's run deadline in seconds: the default when None, else a positive, finite number (LeaseError if not).
+│       │   ├── def hold_job_run(workspace_id, job_id, deadline) # A run is queued: it holds the leases its submitter carries until `end_job_run`, or until `delay + deadline` seconds from now.
+│       │   ├── def scheduled_row(conn, workspace_id, job_id, deadline, ...) # Around a scheduled row's write, under that row's lock (`write_scheduled_row` is its one caller): a one-shot's new run is taken first (a bad...
+│       │   ├── def run_ends_if_not_written(run_id) # Around a row's write for a run taken before it (an immediate job's row): if the write fails, the run ends.
+│       │   ├── def join_job_run(job_id, created_at) # A submission coalesced into an immediate job (the row with that id and creation time, whichever workspace queued it) holds its own leases on...
+│       │   ├── def claim_waiting_run(workspace_id, job_id, args_json) # A scheduled row is being marked running (`start_scheduled_row`): the run whose id the row carries is now running (None when no run of this p...
+│       │   ├── def write_scheduled_row(conn, workspace_id, job_id, ext_name, ...) # Writes a scheduled row, or replaces the one with its id, waiting to run at `next_run_at`; a one-shot's row carries a new run that holds its...
+│       │   ├── def drop_scheduled_row(conn, job_id) # Cancels a scheduled row: it is deleted, and the run waiting in it, if it hasn't started, holds nothing.
+│       │   ├── def pause_scheduled_row(conn, job_id) # Pauses a scheduled row (a paused one-shot may never run, so its waiting run holds nothing).
+│       │   ├── def resume_scheduled_row(conn, job_id, now, reset_timer) # Puts a paused scheduled row back to waiting, from `now` plus its interval if `reset_timer`.
+│       │   ├── def start_scheduled_row(conn, workspace_id, row) # The metronome starts a row it read as waiting: marked running only if it is still that row, waiting (not replaced, paused, cancelled or star...
+│       │   ├── def unstart_scheduled_row(conn, job_id, run_id) # A started row's run never got a thread: it ends, and with `requeue` the row waits again (for a later boot).
+│       │   ├── def finish_scheduled_row(conn, job_id, run_id) # A started row's run is done: the row it started (`started` is that row's next_run_at and arguments) waits for `next_run_at`, or is deleted w...
+│       │   ├── def requeue_started_rows(conn) # Rows marked running that this process didn't start wait again: a previous process's, at boot or when a workspace's schema is set up again.
+│       │   ├── def end_job_run(run_id) # The run is over, however it ended (its thread is done with it, or it will never run); with `only_waiting`, only if it hasn't started (checke...
+│       │   ├── def finish_job_run(workspace_id, job_id, run_id) # An immediate job's thread is done with it (or it never got one): whoever waits on it is woken, and its run's holds end.
+│       │   └── def reset()         # Forgets every run (test isolation and a reset of the host's state).
+│       ├── job_tracking.py         # Which immediate jobs' threads are still running, by (workspace, job id), moved out of workers/__init__; wait_for_jobs waits on these.
+│       │   ├── def track_job(workspace_id, job_id) # The job is queued for a thread.
+│       │   ├── def untrack_job(workspace_id, job_id) # The job's thread is done with it (or it never got one); whoever waits on it is woken.
+│       │   ├── def job_thread_runs(workspace_id, job_id) # Whether the job is queued for or held by a thread in that workspace.
+│       │   ├── def tracked_job_events(workspace_id, job_id, prefix) # The events of the workspace's tracked jobs with that id or id prefix (set when each is untracked).
+│       │   ├── def reset()         # Forgets every tracked job (part of workers.reset(), after the pools are quiesced) and wakes whoever waits on one.
+│       │   └── def wait_for_jobs(workspace_id, prefix, job_id, timeout) # Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses.
 │       └── scratch.py              # 1b stubs for domain-neutral job scratch directory helpers and ranged file reads.
 │           ├── def register_ephemeral_artifact(filepath, owner, ttl_seconds, workspace_id) # Registers a temporary file for automatic TTL garbage collection.
 │           ├── def sweep_ephemeral_artifacts(workspace_id, dag_coordinators, dag_lock) # Sweeps and deletes expired temporary files/directories, old immediate jobs, and stale DAG state.
@@ -338,6 +386,7 @@ akasa/
 │       ├── 0017_origins_and_authority.md # ADR 0017, Origins and Authority: every call carries an origin, inherited and never invented; one predicate for what machines may call; confi...
 │       ├── 0018_write_tickets_and_write_outcomes.md # ADR 0018, Write Tickets and Write Outcomes: every queued write has a ticket; a write that didn't land is failed, refused or held; writers that promise a result raise.
 │       ├── 0019_file_identity_one_write_door_and_mount_generation.md # ADR 0019: File Identity, Mount-Table Generation, and the One Write Door.
+│       ├── 0020_leases.md          # ADR 0020: leases: three invariants (a hold belongs to a run, a lease has instances, a lapse is a fact of time), the sweep table, run deadlin...
 │       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       │   ├── 0001_domain_agnostic_ioc_and_process_sandboxing.md # ADR 0001: Domain-Agnostic Inversion of Control & Process Sandboxing
 │       │   ├── 0002_thread_safe_caching_sse_bus_and_vfs_barriers.md # ADR 0002: Thread-Safe Caching, SSE Event Bus, and Non-Blocking VFS Barriers
@@ -391,7 +440,7 @@ akasa/
         ├── test_event_bus_barrier.py # Tests that the event-bus barrier waits for every background hook queued before it, reports a timeout, and that reset_state() waits for queue...
         │   └── class TestEventBusBarrier(unittest.TestCase) # A background hook still running must hold up the barrier and the test-harness reset.
         ├── test_git_dir_reads.py   # #145, written red first: no machine origin, and no frame, reads a git path or the credential store through the VFS; a planted repository lay...
-        │   ├── class TestGitPathsNeedTheReadPermission(AuthoritySandbox) # No machine reads git's files through the VFS; people and the system can; other files read as before.
+        │   ├── class TestGitPathsNeedTheReadPermission(AuthoritySandbox) # Verifies that git paths and credential stores require explicit permissions, restricting machine-level VFS access.
         │   ├── class TestWhatCountsAsGits(AuthoritySandbox) # git's credential store counts (Fable, check 1); a folder doesn't become git's by its contents, so a machine can't lock machines out of a rep...
         │   └── class TestReadGateRule(AuthoritySandbox) # READ_GATE_MANDATE flags a kernel read through the view outside the allowed functions, by name, alias or attribute (Opus, check 1: an aliased...
         ├── test_git_dir_writes.py  # #142: tests for git paths through the configuration gate and every VFS write path.
@@ -400,6 +449,26 @@ akasa/
         │   └── class TestAkasaKernelHardening(unittest.TestCase) # Behavioral unit tests for RFC 0048 Akasa Micro-Kernel hardening, VFS idempotency, and system isolation.
         ├── test_kiemma_isolation.py # 1b failing test for KIEMMA_IMPORT_ISOLATION in akasa's fitness suite (asserts the specific rule name fired).
         │   └── class TestKiemmaImportIsolation(unittest.TestCase) # Production code in akasa must never import kiemma (any import form).
+        ├── test_leases.py          # Leases: the invariants, the sweep table, holds by jobs, one-shots, hooks and writes, deadlines, scheduled rows, settle retries.
+        │   ├── class LeaseCase(unittest.TestCase) # Provides test base methods for managing lease lifecycles, background jobs, and event-driven cleanup.
+        │   ├── class TestLifecycle(LeaseCase) # Tests fundamental lease acquisition, renewal, workspace scoping, and automatic expiration/sweeping.
+        │   ├── class TestALapseIsAFactOfTime(LeaseCase) # Tests that leases terminate at the correct deadline regardless of activity or when they are detected.
+        │   ├── class TestLeaseCallsNeverBlock(LeaseCase) # Tests that lease management operations remain performant and non-blocking under high contention.
+        │   ├── class TestTheHostsRouterIsNotOnTheCallersThread(LeaseCase) # Tests that event bus routing and error reporting do not introduce synchronous delays to the host.
+        │   ├── class TestCarrying(LeaseCase) # Tests that lease context is correctly attached to execution environments and baggage is validated.
+        │   ├── class TestHolds(LeaseCase) # Tests that holds correctly enforce run deadlines and manage termination for tasks and hooks.
+        │   ├── class TestJobsHoldLeases(LeaseCase) # Tests that active job execution extends lease lifespans and that terminations are handled gracefully.
+        │   ├── class TestDelayedOneShotsHoldLeases(LeaseCase) # Tests that scheduled one-shot tasks manage their lease holds during pending, running, or cancelled states.
+        │   ├── class TestBackgroundHooksHoldLeases(LeaseCase) # Tests that background hook emissions maintain lease validity until completion or deadline expiration.
+        │   ├── class TestQueuedWritesHoldLeases(LeaseCase) # Tests that queued database writes hold their associated leases until commit, even during failures.
+        │   ├── class TestRound3hFixes(LeaseCase) # Tests regression fixes for lease cross-workspace interaction, deadline handling, and job cancellation.
+        │   ├── class TestRound3iRaces(LeaseCase) # Tests race conditions involving job submission, joining, and termination states.
+        │   ├── class TestRound3jRowSteps(LeaseCase) # Tests row-level state machine transitions and write failures under the Metronome ledger.
+        │   ├── class TestRound3lOneOwner(LeaseCase) # Round 3l: a scheduled job's ledger row has one owner, the job lease module, which changes it only together with its run, under that row's on...
+        │   ├── class TestRound3mStartedRows(LeaseCase) # Round 3m: a row this process is running is never set back to waiting under it, a row is matched by what it holds even when that is NULL, and...
+        │   ├── class TestRound3nOneMarkPerStart(LeaseCase) # Round 3n: the mark that keeps a running row from being set back to waiting belongs to the start that made it, and a run that ends settles it...
+        │   ├── class TestRound3oSettling(LeaseCase) # Round 3o: a run's settle is retried once and reported if it still fails (Decisions 12-20 21:11); only the start that owns a row settles it;...
+        │   └── class TestEveryQueueChoosesAboutLeases(unittest.TestCase) # Verifies that every task-queuing path explicitly declares whether it carries the caller's leases.
         ├── test_machine_authority.py # Layer 1 tests: per-method audience, is_machine_callable, the dispatch check in ctx.call, and settings routes human-only.
         │   └── class TestMachineAuthority(AuthoritySandbox) # KEEP
         ├── test_master_key_boundary.py # Layers 2 and 3 in the kernel: no key in any schema, nothing created or written on read, describe/reveal/rotate human-only, rotation never st...
@@ -434,16 +503,16 @@ akasa/
         │   ├── class TestMountsBetweenCheckAndCommit(_Generation) # A folder that became a root, a driver volume mounted after the check or after the recheck: nothing written.
         │   ├── class TestTiesAndOwnVolumes(_Generation) # A tie labelled with the URI's own volume; own is scheme and volume; links out of subclass and wrapper volumes are outside_volume.
         │   ├── class TestWalkAndRead(_Generation) # walk lists what no volume holds; a read of an absolute path needs the artifact flag.
-        │   ├── class TestAPassIsLocatedUnderOneGeneration(_Generation)
-        │   ├── class TestTheOutsideNoteIsForItsOwnPath(_Generation)
-        │   ├── class TestEveryMutationMovesTheGenerationAfterIt(_Generation)
-        │   ├── class TestAMountThatChangesNothing(_Generation)
-        │   ├── class TestOtherWorkspacesMountsDoNotRelocate(_Generation)
-        │   ├── class TestWalkAsksTheRouter(_Generation)
-        │   ├── class TestTheExtensionContextResolvesNoBarePath(_Generation)
-        │   ├── class TestAChangeUndoneWithinAPassIsSeen(_Generation)
-        │   ├── class TestAFlaggedRealPathTakesItsUrisRoute(_Generation)
-        │   └── class TestTheReadSideFlagIsNamedRealPath(_Generation)
+        │   ├── class TestAPassIsLocatedUnderOneGeneration(_Generation) # Tests the lifecycle of pass relocation when mount changes occur, enforcing a 3-try limit for settlement.
+        │   ├── class TestTheOutsideNoteIsForItsOwnPath(_Generation) # Verifies that outside volume notes are only read for their own URI and do not incorrectly leak to other paths.
+        │   ├── class TestEveryMutationMovesTheGenerationAfterIt(_Generation) # Ensures that every write-door mutation correctly triggers a mount table generation update after the change.
+        │   ├── class TestAMountThatChangesNothing(_Generation) # Tests that redundant mount declarations do not trigger generation moves or batch refusals.
+        │   ├── class TestOtherWorkspacesMountsDoNotRelocate(_Generation) # Confirms that mounting activity in peer workspaces does not cause local workspace batch relocations.
+        │   ├── class TestWalkAsksTheRouter(_Generation) # Verifies that the file walk operation correctly filters out links leading out of all volumes.
+        │   ├── class TestTheExtensionContextResolvesNoBarePath(_Generation) # Tests that the extension context forces URI/flagged-path use, preventing bare path ambiguity.
+        │   ├── class TestAChangeUndoneWithinAPassIsSeen(_Generation) # Ensures that changes effectively undone within a pass still trigger pass relocation.
+        │   ├── class TestAFlaggedRealPathTakesItsUrisRoute(_Generation) # Verifies that real paths resolved with the flag behave consistently with their canonical URIs.
+        │   └── class TestTheReadSideFlagIsNamedRealPath(_Generation) # Tests that the read-side path flag is correctly named 'real_path' and enforces its usage.
         ├── test_vfs_reset_drain.py # Tests that reset_state drains queued VFS writes before switching the daemon cwd
         │   └── class TestVfsResetDrain(unittest.TestCase) # reset_state() drains queued VFS writes first, so they land under the cwd they were queued for.
         ├── test_vfs_view.py        # The split changes no behaviour: merge-base keys (absolute and relative), the recorder, and what akasa.vfs re-exports and shares.
@@ -479,19 +548,20 @@ akasa/
         │   └── class TestRootsSnapshots(_Rules) # Round 5: the cache key is the real path, not only the inode.
         ├── test_vfs_write_tickets.py # Tests for write tickets (#94): failed saves, deletes, moves and bulk operations are reported by their tickets and no longer served; a barrie...
         │   ├── class TestTicketsReportFailedWrites(_Sandbox) # KEEP
-        │   ├── class TestTicketsReviewRound(_Sandbox) # Tests verifying fixes from the first blind review of the write-tickets mechanism (pc48 x4 to x6).
-        │   ├── class TestTicketsReviewRound2(_Sandbox) # Tests verifying fixes from the second blind review of the write-tickets mechanism (pc48 x7 to x9).
+        │   ├── class TestTicketsReviewRound(_Sandbox) # Tests verifying fixes from the first blind review of the write-tickets mechanism.
+        │   ├── class TestTicketsReviewRound2(_Sandbox) # Tests verifying fixes from the second blind review of the write-tickets mechanism.
         │   ├── class TestTicketsReviewRound3(_Sandbox) # Tests verifying fixes from the third blind review of the write-tickets mechanism (pc48 x10 to x12).
         │   ├── class TestTicketsReviewRound4(_Sandbox) # Fixes from the fourth blind round (pc48 x13 to x15).
         │   ├── class TestTicketsReviewRound4b(_Sandbox) # Fixes found by the fresh-agent checks of fix round 4 (Fable and Opus, before the patch went out).
-        │   ├── class TestTicketsReviewRound4c(_Sandbox) # Fixes from the second fresh-agent checks of fix round 4 (both said ready; these are their low findings).
-        │   ├── class TestTicketsReviewRound5(_Sandbox) # Tests verifying fixes from the fifth blind review of the write-tickets mechanism (pc48 x16 to x18).
-        │   ├── class TestTicketsReviewRound5b(_Sandbox) # Fixes from the fresh-agent checks of fix round 5 (Fable and Opus).
+        │   ├── class TestTicketsReviewRound4c(_Sandbox) # Verifies low-level fixes from the second fresh-agent check of fix round 4.
+        │   ├── class TestTicketsReviewRound5(_Sandbox) # Tests verifying fixes from the fifth blind review of the write-tickets mechanism.
+        │   ├── class TestTicketsReviewRound5b(_Sandbox) # Verifies fixes from the fresh-agent checks of fix round 5, specifically regarding move semantics and status code propagation.
         │   └── class TestTicketsReviewRound6(_Sandbox) # Small fixes from blind round 6 (x19 to x21), done at once.
         ├── test_worker_contracts.py # Unit tests for signature-driven worker validation, DAG chains, and envelope isolation
         │   └── class TestAkasaWorkerContracts(unittest.TestCase) # Behavioral tests for worker validation, DAG chains, job lifecycles, cancellation, and scratch management.
         ├── test_workers_reset_quiesce.py # Tests that reset_state stops the metronome and job pools so no background thread outlives its sandbox
-        │   └── class TestWorkersResetQuiesce(unittest.TestCase) # reset_state() stops the metronome and job pools so no background thread outlives its sandbox.
+        │   ├── class TestWorkersResetQuiesce(unittest.TestCase) # reset_state() stops the metronome and job pools so no background thread outlives its sandbox.
+        │   └── class TestJobTrackingReset(unittest.TestCase) # Gemini's akasa close: job_tracking kept its tracked jobs across workers.reset(); now it forgets them and wakes whoever waits on one.
         └── test_wrapper_cwd.py     # A2.12 Part 1 implementation (Gemini rounds 1 to 3, combined by Claude).
             ├── def test_wrapper_from_tests_dir_matches_root() # Confirms that the ID collection results are consistent when run from the tests directory versus the root.
             └── def test_wrapper_from_unrelated_temp_dir_matches_root() # Confirms that the ID collection results are consistent when run from an unrelated temporary directory.

@@ -91,22 +91,22 @@ class JobManager:
         self.root_job_id = root_job_id or job_id
         self.chain_state = dict(chain_state) if isinstance(chain_state, dict) else {}
         self.chain_history = list(chain_history) if isinstance(chain_history, list) else []
-    def submit(self, task_name, coalesce=False, job_category="system_background", job_id=None, **kwargs):
+    def submit(self, task_name, coalesce=False, job_category="system_background", job_id=None, run_deadline=None, **kwargs):
         validate_worker_kwargs(self.ext_name, task_name, kwargs, allow_extra=False)
         job_prefix = self.ext_name[:3].lower()
         resolved_id = job_id or f"{job_prefix}_{uuid.uuid4().hex[:8]}"
         args_json = json.dumps(kwargs)
         return submit_immediate_job(
-            resolved_id, self.ext_name, task_name, args_json, self.workspace_id, coalesce=coalesce, job_category=job_category
-        )
+            resolved_id, self.ext_name, task_name, args_json, self.workspace_id, coalesce=coalesce,
+            job_category=job_category, run_deadline=run_deadline)
 
-    def submit_one_shot(self, task_name, delay_ms, job_id=None, **kwargs):
+    def submit_one_shot(self, task_name, delay_ms, job_id=None, run_deadline=None, **kwargs):
         kwargs.pop("job_category", None)
         validate_worker_kwargs(self.ext_name, task_name, kwargs, allow_extra=False)
         job_prefix = self.ext_name[:3].lower()
         resolved_id = job_id or f"{job_prefix}_{uuid.uuid4().hex[:8]}"
         args_json = json.dumps(kwargs)
-        submit_one_shot_job(resolved_id, self.ext_name, task_name, delay_ms, args_json, self.workspace_id)
+        submit_one_shot_job(resolved_id, self.ext_name, task_name, delay_ms, args_json, self.workspace_id, run_deadline=run_deadline)
         return resolved_id
 
     def schedule(self, task_name, interval_ms, jitter_ms=0, job_id=None, **kwargs):

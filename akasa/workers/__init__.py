@@ -13,7 +13,6 @@ from typing import TypedDict, List, Dict, Any, Optional, Literal, Union
 from concurrent.futures import ThreadPoolExecutor
 from akasa.context import (
     execution_frame,
-    get_current_baggage,
     get_current_origin,
     origin_class,
     require_origin,
@@ -34,6 +33,11 @@ from akasa.process import (
     set_job_output_opener,
 )
 from akasa.state import get_all_workspace_ids, is_extension_enabled
+from akasa.workers.job_leases import (drop_scheduled_row, finish_job_run, finish_scheduled_row, hold_job_run,
+                                      end_job_run, job_baggage, join_job_run, pause_scheduled_row, requeue_started_rows,
+                                      resume_scheduled_row, run_deadline_seconds, run_ends_if_not_written,
+                                      start_scheduled_row, unstart_scheduled_row, write_scheduled_row, RUN_KEY)
+from akasa.workers.job_tracking import reset as _reset_job_tracking, track_job, untrack_job, wait_for_jobs
 from akasa.workers.scratch import (
     open_job_output,
     register_ephemeral_artifact,
@@ -110,8 +114,6 @@ _io_pool_local = threading.local()
 _metronome_thread = None
 _shutdown_event = threading.Event()
 _metronome_wakeup = threading.Condition()
-_active_job_events: Dict[tuple, threading.Event] = {}
-_active_job_lock = threading.Lock()
 _dag_coordinators: Dict[str, Dict[str, Any]] = {}
 _dag_lock = threading.Lock()
 _callbacks = {}
@@ -386,23 +388,6 @@ def run_parallel(fn, items, max_workers: int = 4) -> list:
     return [f.result() for f in futures]
 
 
-def wait_for_jobs(workspace_id: str, prefix: str = None, job_id: str = None, timeout: float = 10.0) -> bool:
-    """Blocks the calling thread until all matching in-flight immediate jobs complete or timeout elapses."""
-    deadline = time.time() + timeout
-    while True:
-        remaining = deadline - time.time()
-        if remaining <= 0:
-            return False
-        with _active_job_lock:
-            matching_events = [
-                ev for (ws, jid), ev in _active_job_events.items()
-                if ws == workspace_id and ((job_id and jid == job_id) or (prefix and jid.startswith(prefix)))
-            ]
-        if not matching_events:
-            return True
-        if not matching_events[0].wait(timeout=min(remaining, 0.5)):
-            if time.time() >= deadline:
-                return False
 def _merge_state_deltas(target_state: Dict[str, Any], deltas: Dict[str, Any]) -> None:
     """Merges step state_deltas into the shared pipeline chain_state dictionary."""
     if not deltas or not isinstance(deltas, dict):
@@ -468,17 +453,17 @@ def _prepare_job_payload(args_json, workspace_id, deferred=False):
     if not isinstance(args_payload, dict):
         raise ValueError(f"A job's arguments must be a JSON object, not {type(args_payload).__name__}.")
     args_payload.setdefault("_workspace_id", workspace_id)
-    # An immediate job keeps the origin of whoever submitted it; a caller-supplied '_origin' is always discarded.
-    args_payload.pop("_origin", None)
+    # An immediate job keeps the origin and baggage of whoever submitted it; a caller's own are always discarded.
+    args_payload = {k: v for k, v in args_payload.items() if k not in ("_origin", "_baggage", RUN_KEY)}
     job_origin = SCHEDULED_ORIGIN if deferred else require_origin("submit a job")
     if job_origin:
         args_payload["_origin"] = job_origin
-    submitter_baggage = get_current_baggage()
+    submitter_baggage = job_baggage(deferred)
     if submitter_baggage:
         args_payload["_baggage"] = submitter_baggage
     serialized_json = json.dumps(args_payload)
     return workspace_id, conn, now, serialized_json
-def submit_job(job_id, ext_name, callback_name, interval_ms, args_json="{}", jitter_ms=0, workspace_id=None):
+def submit_job(job_id, ext_name, callback_name, interval_ms, args_json="{}", jitter_ms=0, workspace_id=None, run_deadline=None):
     """
     Schedules a recurring background task in the SQLite Ledger.
 
@@ -488,17 +473,16 @@ def submit_job(job_id, ext_name, callback_name, interval_ms, args_json="{}", jit
     """
     if _shutdown_event.is_set():
         return False
-    workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id, deferred=True)
-    conn.execute("""
-        INSERT OR REPLACE INTO jobs (id, ext_name, callback_name, interval_ms, jitter_ms, next_run_at, status, args_json)
-        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
-    """, (job_id, ext_name, callback_name, interval_ms, jitter_ms, now, args_json))
-    conn.commit()
+    deferred = True if interval_ms and interval_ms > 0 else "once"  # a one-shot holds its submitter's leases (ADR 0020)
+    deadline = run_deadline_seconds(run_deadline)
+    workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id, deferred=deferred)
+    write_scheduled_row(conn, workspace_id, job_id, ext_name, callback_name, interval_ms=interval_ms, jitter_ms=jitter_ms,
+                        next_run_at=now, args_json=args_json, deadline=deadline, one_shot=deferred == "once")
     with _metronome_wakeup:
         _metronome_wakeup.notify_all()
 
 
-def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, args_json="{}", workspace_id=None):
+def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, args_json="{}", workspace_id=None, run_deadline=None):
     """
     Schedules a one-time delayed task.
     The task will execute once when `delay_ms` elapses and will be automatically deleted from the ledger.
@@ -506,16 +490,11 @@ def submit_one_shot_job(job_id, ext_name, callback_name, delay_ms, args_json="{}
     if _shutdown_event.is_set():
         return False
 
-    now = time.time()
-    next_run = now + (delay_ms / 1000.0)
-
-    workspace_id, conn, _, args_json = _prepare_job_payload(args_json, workspace_id, deferred=True)
-    conn.execute("""
-        INSERT OR REPLACE 
-        INTO jobs (id, ext_name, callback_name, interval_ms, jitter_ms, next_run_at, status, args_json)
-        VALUES (?, ?, ?, 0, 0, ?, 'pending', ?)
-    """, (job_id, ext_name, callback_name, next_run, args_json))
-    conn.commit()
+    deadline = run_deadline_seconds(run_deadline)
+    next_run = time.time() + (delay_ms / 1000.0)
+    workspace_id, conn, _, args_json = _prepare_job_payload(args_json, workspace_id, deferred="once")
+    write_scheduled_row(conn, workspace_id, job_id, ext_name, callback_name, interval_ms=0, jitter_ms=0, next_run_at=next_run,
+                        args_json=args_json, deadline=deadline, one_shot=True, delay=delay_ms / 1000.0)
     with _metronome_wakeup:
         _metronome_wakeup.notify_all()
 def cancel_job(job_id, workspace_id=None):
@@ -524,8 +503,7 @@ def cancel_job(job_id, workspace_id=None):
         workspace_id = sniff_tenant_id()
     workspace_id = workspace_id or "default"
     conn = get_connection("workers", workspace_id=workspace_id)
-    conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
-    conn.commit()
+    drop_scheduled_row(conn, job_id)  # with the run waiting in it, as the row names it (ADR 0020)
 
 def cancel_immediate_job(job_id, workspace_id=None) -> bool:
     """Cancels a pending or processing immediate job; kills process tree only for processing jobs."""
@@ -555,9 +533,7 @@ def pause_job(job_id, workspace_id=None):
     workspace_id = workspace_id or "default"
 
     conn = get_connection("workers", workspace_id=workspace_id)
-    cursor = conn.execute("UPDATE jobs SET status='paused' WHERE id=?", (job_id,))
-    conn.commit()
-    return cursor.rowcount > 0
+    return pause_scheduled_row(conn, job_id)  # a paused one-shot may never run, so it holds nothing (ADR 0020)
 
 def resume_job(job_id, workspace_id=None, reset_timer=True):
     """Restores a paused job to pending status, optionally recalculating next_run_at."""
@@ -565,33 +541,19 @@ def resume_job(job_id, workspace_id=None, reset_timer=True):
         workspace_id = sniff_tenant_id()
     workspace_id = workspace_id or "default"
 
-    conn = get_connection("workers", workspace_id=workspace_id)
-    if reset_timer:
-        row = conn.execute("SELECT interval_ms FROM jobs WHERE id=?", (job_id,)).fetchone()
-        if not row:
-            return False
-        interval_ms = row["interval_ms"] or 0
-        next_run = time.time() + (interval_ms / 1000.0)
-        cursor = conn.execute(
-            "UPDATE jobs SET status='pending', next_run_at=? WHERE id=?",
-            (next_run, job_id)
-        )
-    else:
-        cursor = conn.execute("UPDATE jobs SET status='pending' WHERE id=?", (job_id,))
-    conn.commit()
-    return cursor.rowcount > 0
+    return resume_scheduled_row(get_connection("workers", workspace_id=workspace_id), job_id, time.time(), reset_timer)
 def _coalescing_class(origin):
     """The origins whose jobs may join each other: an origin class, with 'public' kept apart from other machines."""
     return "public" if origin == "public" else origin_class(origin)
 
 
-def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", workspace_id=None, coalesce=False, job_category="system_background"):
+def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", workspace_id=None, coalesce=False, job_category="system_background", run_deadline=None):
     """Drops a task directly into the active ThreadPoolExecutor and logs its lifecycle for UI polling."""
     if _shutdown_event.is_set():
         return False
     if _executor is None or _interactive_executor is None:
         start_workers()
-
+    deadline = run_deadline_seconds(run_deadline)
     workspace_id, conn, now, args_json = _prepare_job_payload(args_json, workspace_id)
     if coalesce == "args":
         existing = conn.execute(
@@ -605,7 +567,7 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
         # job, and a read-only 'public' request never joins a machine that writes.
         submitter_class = _coalescing_class(json.loads(args_json).get("_origin"))
         for existing in conn.execute(
-            "SELECT id, args_json FROM immediate_jobs WHERE ext_name=? AND callback_name=? AND status IN ('pending', 'processing')",
+            "SELECT id, args_json, created_at FROM immediate_jobs WHERE ext_name=? AND callback_name=? AND status IN ('pending', 'processing')",
             (ext_name, callback_name)
         ).fetchall():
             try:
@@ -613,6 +575,7 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
             except Exception:
                 existing_origin = None
             if _coalescing_class(existing_origin) == submitter_class:
+                join_job_run(existing['id'], existing['created_at'])  # its leases hold that job's run
                 return existing['id']
     # Seed the initial artifact with chain context so the UI knows its place in the pipeline
     initial_artifact = {}
@@ -628,24 +591,25 @@ def submit_immediate_job(job_id, ext_name, callback_name, args_json="{}", worksp
                 initial_artifact['root_job_id'] = parsed_args['root_job_id']
     except Exception:
         pass
-    conn.execute("""
-        INSERT OR REPLACE INTO immediate_jobs (id, ext_name, callback_name, status, status_message, artifact_json, created_at, updated_at, args_json, job_category)
-        VALUES (?, ?, ?, 'processing', 'Initializing...', ?, ?, ?, ?, ?)
-    """, (job_id, ext_name, callback_name, json.dumps(initial_artifact), now, now, args_json, job_category))
-    conn.commit()
-    with _active_job_lock:
-        _active_job_events[(workspace_id, job_id)] = threading.Event()
+    run = hold_job_run(workspace_id, job_id, deadline, created_at=now)  # before its row: a join finds it (ADR 0020)
+    with run_ends_if_not_written(run):
+        conn.execute("""
+            INSERT OR REPLACE INTO immediate_jobs (id, ext_name, callback_name, status, status_message, artifact_json, created_at, updated_at, args_json, job_category)
+            VALUES (?, ?, ?, 'processing', 'Initializing...', ?, ?, ?, ?, ?)
+        """, (job_id, ext_name, callback_name, json.dumps(initial_artifact), now, now, args_json, job_category))
+        conn.commit()
+    track_job(workspace_id, job_id)
     if not _shutdown_event.is_set():
         target_pool = _interactive_executor if (not is_dag_or_chain and job_category == "ui_blocking") else _executor
         try:
-            target_pool.submit(_execute_immediate_job, job_id, ext_name, callback_name, args_json, workspace_id)
+            target_pool.submit(_execute_immediate_job, job_id, ext_name, callback_name, args_json, workspace_id
+                               ).add_done_callback(lambda _done: finish_job_run(workspace_id, job_id, run))  # however it ends
         except RuntimeError as e:
-            with _active_job_lock:
-                ev = _active_job_events.pop((workspace_id, job_id), None)
-                if ev:
-                    ev.set()
+            finish_job_run(workspace_id, job_id, run)
             if "shutdown" not in str(e).lower():
                 raise
+    else:
+        finish_job_run(workspace_id, job_id, run)
     return job_id
 def update_immediate_job_meta(job_id, meta_dict, workspace_id="default"):
     """Helper for workers to safely update discrete metrics without altering stream status."""
@@ -923,10 +887,7 @@ def _execute_immediate_job(job_id, ext_name, callback_name, args_json, target_ws
         else:
             update_immediate_job_status(job_id, 'completed', msg, artifact, target_ws)
     clear_job_cancelled(job_id)
-    with _active_job_lock:
-        ev = _active_job_events.pop((target_ws, job_id), None)
-        if ev:
-            ev.set()
+    untrack_job(target_ws, job_id)
     close_thread_connections()
 def sweep_ephemeral_artifacts(workspace_id="default"):
     """Sweeps and deletes expired temporary files/directories and old immediate jobs."""
@@ -934,7 +895,11 @@ def sweep_ephemeral_artifacts(workspace_id="default"):
 
 register_callback("workers", "sweep_ephemeral_artifacts", sweep_ephemeral_artifacts)
 
-def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_json, fallback_ws="default"):
+def _started_row(next_run_at, args_json):
+    """The row a run started, as the metronome read it (None when not known: every running row of its id matches)."""
+    return (next_run_at, args_json) if next_run_at is not None and (args_json is None or isinstance(args_json, str)) else None
+def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_json, fallback_ws="default", run_id=None,
+                 next_run_at=None, start=None):
     """Executes the mapped Python callback inside the ThreadPool ensuring contextual tenant forwarding."""
     func = _callbacks.get(f"{ext_name}:{callback_name}")
     target_ws = fallback_ws
@@ -945,14 +910,13 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
     except Exception:
         kwargs = {}
     if isinstance(kwargs, dict):
-        kwargs.pop("_origin", None)
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_origin", RUN_KEY)}
     job_origin = SCHEDULED_ORIGIN  # whoever scheduled it, and whatever an older row stored
     job_baggage = kwargs.pop("_baggage", None) if isinstance(kwargs, dict) else None
     if not is_extension_enabled(ext_name, target_ws):
         print(f"⚠️ [Worker] Extension '{ext_name}' is disabled in workspace '{target_ws}'. Dropping recurring job '{job_id}'.")
-        conn = get_connection("workers", workspace_id=target_ws)
-        conn.execute("DELETE FROM jobs WHERE id=?", (job_id,))
-        conn.commit()
+        finish_scheduled_row(get_connection("workers", workspace_id=fallback_ws), job_id, run_id, next_run_at=None,
+                             started=_started_row(next_run_at, args_json), token=start)
         close_thread_connections()
         return
     if func:
@@ -974,23 +938,18 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
         print(f"⚠️ [Worker] Callback '{ext_name}:{callback_name}' not found for job {job_id}. Suspending job.")
         interval_ms = 0 # Force job deletion
 
-    if not _shutdown_event.is_set():
+    try:  # even while the workers stop: a stop leaves the row to this run (ADR 0020)
+        actual_interval = interval_ms
+        if jitter_ms and jitter_ms > 0:
+            actual_interval += random.randint(-jitter_ms, jitter_ms)
+        # Only the row this run started settles: one re-submitted, paused or started anew meanwhile is left to its own run.
+        finish_scheduled_row(get_connection("workers", workspace_id=fallback_ws), job_id, run_id,  # its own ledger
+                             next_run_at=time.time() + actual_interval / 1000.0 if interval_ms > 0 else None,
+                             started=_started_row(next_run_at, args_json), token=start)
+    except Exception as e:  # tried twice: the row stays marked running until a restart, so say so (Decisions 12-20 21:11)
         try:
-            actual_interval = interval_ms
-            if jitter_ms and jitter_ms > 0:
-                actual_interval += random.randint(-jitter_ms, jitter_ms)
-            conn = get_connection("workers", workspace_id=target_ws)
-            # Only settle the row this run claimed. If the job was re-submitted while it ran
-            # (submit_one_shot_job resets it to 'pending' with new args) or paused, that newer
-            # state wins: deleting or rescheduling it here would silently drop the new work.
-            if interval_ms > 0:
-                next_run = time.time() + (actual_interval / 1000.0)
-                conn.execute("UPDATE jobs SET status='pending', next_run_at=? WHERE id=? AND status='running'", (next_run, job_id))
-            else:
-                conn.execute("DELETE FROM jobs WHERE id=? AND status='running'", (job_id,))
-            conn.commit()
-        except Exception:
-            pass
+            hooks.emit_system_error(source=f"Cron:{ext_name}:{callback_name}", error_type="ScheduleNotSettled", message=f"Job '{job_id}' ran, but its row couldn't be settled (tried twice): {e}. It stays marked running until a restart.", traceback=traceback.format_exc(), payload=json.dumps({"job_id": job_id}), workspace_id=fallback_ws)
+        except Exception: pass
     close_thread_connections()
 def _metronome_loop():
     """The unified Event Loop dispatcher supporting dynamic multi-tenancy with condition-variable sleep."""
@@ -1012,16 +971,17 @@ def _metronome_loop():
                         executor = _executor
                         if _shutdown_event.is_set() or executor is None:
                             break
-                        conn.execute("UPDATE jobs SET status='running' WHERE id=?", (row['id'],))
-                        conn.commit()
-
+                        start, run = start_scheduled_row(conn, ws_id, row)  # only as read, with its run
+                        if not start:
+                            continue
                         jitter = row['jitter_ms'] if 'jitter_ms' in row.keys() else 0
                         try:
-                            executor.submit(_execute_job, row['id'], row['ext_name'], row['callback_name'], row['interval_ms'], jitter, row['args_json'], ws_id)
+                            executor.submit(_execute_job, row['id'], row['ext_name'], row['callback_name'], row['interval_ms'], jitter, row['args_json'], ws_id,
+                                            run, row['next_run_at'], start).add_done_callback(lambda _done, run=run: end_job_run(run))
                         except RuntimeError as sub_err:
-                            if "shutdown" in str(sub_err).lower():
-                                conn.execute("UPDATE jobs SET status='pending' WHERE id=?", (row['id'],))
-                                conn.commit()
+                            shutdown = "shutdown" in str(sub_err).lower()
+                            unstart_scheduled_row(conn, row['id'], run, requeue=shutdown, token=start)
+                            if shutdown:
                                 break
                             raise
 
@@ -1123,6 +1083,7 @@ def _quiesce_background_workers(join_timeout: float = 5.0) -> None:
 def reset() -> None:
     """Quiesces background workers, resets process cancellation state, and clears workspace schema watermarks."""
     _quiesce_background_workers()
+    _reset_job_tracking()  # after the pools: a job they dropped untracks itself, and nothing waits on one that won't run
     _reset_process_state()
     with _SCHEMA_INIT_LOCK:
         _INITIALIZED_WORKSPACES.clear()
@@ -1156,12 +1117,9 @@ def _init_worker_schema(workspace_id="default"):
         # SQLite Boot Concurrency Guardrail
         for _ in range(5):
             try:
-                conn.execute("UPDATE jobs SET status='pending' WHERE status='running'")
-                conn.execute("""
-                    INSERT OR REPLACE INTO jobs (id, ext_name, callback_name, interval_ms, jitter_ms, next_run_at, status, args_json)
-                    VALUES ('sys_garbage_collector', 'workers', 'sweep_ephemeral_artifacts', 300000, 10000, 0, 'pending', '{}')
-                """)
-                conn.commit()
+                requeue_started_rows(conn)
+                write_scheduled_row(conn, workspace_id, "sys_garbage_collector", "workers", "sweep_ephemeral_artifacts",
+                                    interval_ms=300000, jitter_ms=10000, next_run_at=0, args_json="{}")
                 break
             except Exception as e:
                 if "locked" in str(e).lower():
@@ -1215,8 +1173,6 @@ def stop_workers(**kwargs):
         _io_executor = None
 
     try:
-        conn = get_connection("workers")
-        conn.execute("UPDATE jobs SET status='pending' WHERE status='running'")
-        conn.commit()
+        requeue_started_rows(get_connection("workers"))
     except Exception:
         pass

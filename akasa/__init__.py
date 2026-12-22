@@ -26,6 +26,8 @@ from akasa.vfs_tickets import (  # a write that did not land: failed at the barr
 import akasa.state as _akasa_state
 from akasa.state import register_core_module
 import akasa.workers as _akasa_workers
+import akasa.leases as _akasa_leases
+import akasa.workers.job_leases as _akasa_job_leases
 import akasa.extension as _akasa_extension
 import akasa.security as _akasa_security  # registers the core 'security' extension and its key routes
 from akasa.auth import auth_bp, get_security_blueprint, get_boot_token
@@ -271,6 +273,8 @@ def reset_state(cwd: Optional[str] = None, control_dir: Optional[str] = None) ->
     _akasa_vfs.reset()
     _akasa_state.reset()
     _akasa_peer.reset()
+    _akasa_leases.reset()
+    _akasa_job_leases.reset()
 
     if cwd is not None:
         _akasa_context._in_test_sandbox = True
