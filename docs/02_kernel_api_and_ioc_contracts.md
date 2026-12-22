@@ -98,7 +98,7 @@ Because Akasa adheres to the **Blind Substrate Mandate**, the host application i
 | `workspace_shutdown` | Host -> Kernel | Evicts thread-local SQLite connections and worker initialization flags for `workspace_id`. |
 | `system_shutdown` | Host -> Kernel | Drains `_VFS_WRITE_QUEUE` and gracefully shuts down Metronome and I/O `ThreadPoolExecutor`s. |
 | `config_mutated` | Bidirectional | Invalidates `@thread_safe_cache` on `load_config(workspace_id)`. |
-| `pre_file_save` | Kernel -> Host | `workspace_id`, `filepath`, `resolved_path`, `content`, `data`. Fired immediately prior to physical VFS disk mutation. |
+| `pre_file_save` | Kernel -> Host | `workspace_id`, `filepath`, `resolved_path`, `content`, `data`. Fired immediately prior to physical VFS disk mutation. The operation is checked again after these hooks: if one changed on disk which file a path names, or where a move lands, the write fails its ticket. `data` is a copy: editing it changes nothing about the write. |
 | `vfs_mutated` | Kernel -> Host | `workspace_id`, `mutations: List[FileMutationPayload]` (`filepath`, `operation`, `ignore_ledger`, optional `relocated_to`/`relocated_from`). |
 | `lease_ended` | Kernel -> Host | `workspace_id`, `lease_id`, `name`, `reason` (`lapsed` or `released`), `ended_at` (wall-clock seconds: when the end happened, which can be before it was found). Emitted once per ended lease instance (ADR 0020), as `system` whichever execution context found the end, carrying no lease. |
 | `job_baton_passed` | Kernel -> Host | `workspace_id`, `root_job_id`, `previous_job_id`, `next_job_id`, `ext_name`. Emitted during sequential or DAG step transitions. |

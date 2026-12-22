@@ -2601,6 +2601,7 @@ class TestRound3oSettling(LeaseCase):
         start_workers()
         self.assertTrue(self.wait_until(lambda: len(failed) == 2, timeout=8), f"settle tries {len(failed)}")
         self.assertTrue(self.wait_until(lambda: bool(self.unsettled_reports("stalled_1"))), "the stall was reported")
+        self.assertIn("tried twice", self.unsettled_reports("stalled_1")[0][1])
         self.reopen()
         self.assertEqual(runs, [1], "a row whose settle failed stays this process's, marked running, until a restart")
         self.assertEqual(self.row("stalled_1")["status"], "running")
@@ -2625,6 +2626,103 @@ class TestRound3oSettling(LeaseCase):
         report = self.unsettled_reports("elsewhere_stall_1")[0]
         self.assertEqual((report[0], report[5]), ("Cron:lease_test:elsewhere_stall", "ScheduleNotSettled"))
         self.assertNotEqual(report[4], other, "reported where its arguments point, not from the ledger that started it")
+
+    def started_row(self, job_id):
+        """A schedule's row, started as the metronome would: (its ledger, the row as read, the start's token, its run)."""
+        submit_job(job_id, "lease_test", "never_called", 60000, "{}", workspace_id=self.ws)
+        self.addCleanup(cancel_job, job_id, self.ws)
+        conn = get_connection("workers", workspace_id=self.ws)
+        row = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        return (conn, row, *job_leases.start_scheduled_row(conn, self.ws, row))
+
+    def settle_with(self, job_id, between_tries):
+        """Settles a started row whose first try fails, running `between_tries` in another thread during the wait."""
+        conn, row, token, run = self.started_row(job_id)
+        failed, finished = [], []
+
+        class _FailsOnce:
+            def execute(self, sql, *args):
+                if "SET status='pending', next_run_at=?" in sql and not failed:
+                    failed.append(True)
+                    raise RuntimeError("database is locked")
+                return conn.execute(sql, *args)
+
+            def __getattr__(self, name):
+                return getattr(conn, name)
+
+        def _wait(_seconds):
+            other = threading.Thread(target=lambda: (between_tries(row), finished.append(True)), daemon=True)
+            other.start()
+            other.join(3)
+            self.assertTrue(finished, "the wait between the two tries held the row's lock")
+
+        with mock.patch.object(job_leases.time, "sleep", side_effect=_wait):
+            job_leases.finish_scheduled_row(_FailsOnce(), job_id, run, next_run_at=time.time() + 60,
+                                            started=(row["next_run_at"], row["args_json"]), token=token)
+        self.assertEqual(failed, [True])
+
+    def test_the_wait_between_the_two_tries_leaves_the_row_free(self):
+        """Fails: the wait holds the row's lock, so pausing that job waits out the whole settle."""
+        self.settle_with("free_1", lambda _row: pause_job("free_1", self.ws))
+        self.assertEqual(self.row("free_1")["status"], "paused", "the second try undid the pause")
+        self.assertFalse(job_leases._STARTED)
+
+    def test_a_row_started_anew_between_the_two_tries_is_left_to_that_start(self):
+        def _start_again(row):
+            conn = get_connection("workers", workspace_id=self.ws)
+            job_leases.pause_scheduled_row(conn, "anew_1")
+            job_leases.resume_scheduled_row(conn, "anew_1", time.time(), reset_timer=False)
+            self.assertIsNotNone(job_leases.start_scheduled_row(conn, self.ws, row)[0])
+
+        self.settle_with("anew_1", _start_again)
+        self.assertEqual(self.row("anew_1")["status"], "running", "the older run settled the newer start's row")
+        self.assertEqual(len(job_leases._STARTED), 1, "the older run gave up the newer start's mark")
+
+    def test_a_settle_that_never_reached_the_row_does_not_say_it_was_tried_twice(self):
+        """Fails: a connection or jitter failure is reported as 'tried twice'."""
+        def _no_ledger(*_args, **_kwargs):
+            raise RuntimeError("ledger unreachable")
+
+        for name, broken in (("get_connection", mock.patch.object(akasa_workers, "get_connection", side_effect=_no_ledger)),
+                             ("jitter", mock.patch.object(akasa_workers.random, "randint", side_effect=_no_ledger))):
+            with self.subTest(broken=name):
+                _conn, row, token, run = self.started_row(f"unreached_{name}")
+                register_callback("lease_test", "never_called", lambda **_kw: None)
+                with broken:
+                    akasa_workers._execute_job(row["id"], "lease_test", "never_called", 60000, 5, row["args_json"], self.ws,
+                                               run, row["next_run_at"], token)
+                reports = self.unsettled_reports(row["id"])
+                self.assertEqual([r[5] for r in reports], ["ScheduleNotSettled"])
+                self.assertNotIn("twice", reports[0][1])
+                self.assertIn("before its row was tried", reports[0][1])
+                self.assertEqual(self.row(row["id"])["status"], "running")
+
+    def test_a_dropped_row_that_cannot_be_settled_is_reported_too(self):
+        """Fails: a disabled extension's row was dropped outside the report, so a failed drop said nothing (ADR 0020)."""
+        for name, extension, callback in (("disabled", "switched_off", "any"), ("missing", "lease_test", "no_such_callback")):
+            with self.subTest(row=name):
+                conn, row, token, run = self.started_row(f"dropped_{name}")
+                tries = []
+
+                class _Locked:
+                    def execute(self, sql, *args):
+                        if sql.startswith("DELETE FROM jobs"):
+                            tries.append(sql)
+                            raise RuntimeError("database is locked")
+                        return conn.execute(sql, *args)
+
+                    def __getattr__(self, attribute):
+                        return getattr(conn, attribute)
+
+                with mock.patch.object(akasa_workers, "get_connection", return_value=_Locked()):
+                    akasa_workers._execute_job(row["id"], extension, callback, 60000, 0, row["args_json"], self.ws,
+                                               run, row["next_run_at"], token)
+                self.assertEqual(len(tries), 2)
+                reports = self.unsettled_reports(row["id"])
+                self.assertEqual([(r[0], r[5]) for r in reports], [(f"Cron:{extension}:{callback}", "ScheduleNotSettled")])
+                self.assertIn("tried twice", reports[0][1])
+                self.assertNotIn(" ran,", reports[0][1])
+                self.assertEqual(self.row(row["id"])["status"], "running")
 
     def test_a_schedule_paused_and_resumed_while_it_runs_is_settled_by_its_newer_start_only(self):
         starts, gates = [], [threading.Event() for _ in range(3)]

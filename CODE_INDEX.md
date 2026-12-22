@@ -272,6 +272,7 @@ akasa/
 │   │   ├── def caller_data(data, check) # A caller's data as queued for the commit worker: without private ('_') keys, so only akasa sets its own (_identities, _batch, _pending_seq:...
 │   │   ├── def check_write_batch(workspace_id, operations, locate, is_read_only, ...) # The one write door's check, for a whole batch of plain operations ({action: save|delete|move, filepath, content, dest_path, delete_source, i...
 │   │   ├── def carried(check)      # The identities a check saw, by role, carried to the commit.
+│   │   ├── def move_as_checked(src, dest, name_inside, named) # Carries out a queued move and returns where it landed: exactly where the recheck decided (`name_inside` is its LANDS_INSIDE_AS), whatever fo...
 │   │   ├── def recheck_write(op, locate, roots) # At commit: why an operation's paths no longer name the files its check saw (the identities it carries as `_identities`), or None when each s...
 │   │   ├── def for_one_call(check) # A per-call write's check in the rules' order: a path refused for what it names goes to no handler; else the gate's own refusal is raised; else protected goes to the handler.
 │   │   └── def refusal_answer(check) # The answer to a refused write: 400 when its paths name no file (invalid, unresolvable), 403 otherwise; nothing queued.
@@ -538,6 +539,8 @@ akasa/
         │   ├── class TestLinksIntoOtherVolumes(_Rules) # A link into a volume with its own driver, or into another workspace's volume, is refused.
         │   ├── class TestMoveLanding(_Rules) # A destination the batch writes into is a folder; the landing is worked out again at commit.
         │   ├── class TestRecheckedBeforeEachOperation(_Rules) # Each operation is rechecked just before it runs: destinations, old files, moves, bulk items; private keys never reach the commit.
+        │   ├── class TestAMoveLandsWhereItWasJudged(_Rules) # The commit decides where a move lands (on its destination, or inside a folder standing there), and the move goes exactly there or not at all...
+        │   ├── class TestCheckedAgainAfterTheHooks(_Rules) # pre_file_save hooks run after the commit's check of an operation.
         │   ├── class TestAnswersAndOverlaps(_Rules) # Answers name no real path; a moved folder's landing and a save's old file are covering paths; a folder as an old file is refused.
         │   ├── class TestTransactionProposals(_Rules) # Protected changes are proposed only once the transaction passes; bulk and gate refusals; public batches; named refusals answered.
         │   ├── class TestWhereIdentitiesLiveAndSpelling(_Rules) # The deepest nested volume; one spelling on disk for equal identities; disk checks read the real path.

@@ -1,3 +1,4 @@
+import contextlib
 import os
 import time
 import json
@@ -224,10 +225,7 @@ def _execute_single_vfs_op(workspace_id: str, op_type: str, filepath: str, conte
         resolved_path = _resolve_physical_path(filepath, workspace_id, op_data.get("is_absolute_artifact"))
         if not resolved_path:
             raise _SkippedWrite(f"Delete aborted: unable to resolve the physical path for '{filepath}' on workspace '{workspace_id}'")
-        try:
-            hooks.emit('pre_file_save', workspace_id=workspace_id, filepath=filepath, resolved_path=resolved_path, content="", data=op_data)
-        except Exception:
-            pass
+        _run_hooks_and_recheck(workspace_id, op_data, (filepath, resolved_path, ""))
         try:
             if os.path.exists(resolved_path):
                 _cache_evict(resolved_path, preserve_ancestors=True)
@@ -246,11 +244,7 @@ def _execute_single_vfs_op(workspace_id: str, op_type: str, filepath: str, conte
         dest_path = op_data.get("dest_path", "")
         resolved_src = _resolve_physical_path(filepath, workspace_id, op_data.get("is_absolute_artifact"))
         resolved_dest = _resolve_physical_path(dest_path, workspace_id, op_data.get("is_absolute_artifact"))
-        try:
-            hooks.emit('pre_file_save', workspace_id=workspace_id, filepath=filepath, resolved_path=resolved_src, content="", data=op_data)
-            hooks.emit('pre_file_save', workspace_id=workspace_id, filepath=dest_path, resolved_path=resolved_dest, content="", data=op_data)
-        except Exception:
-            pass
+        name_inside = _run_hooks_and_recheck(workspace_id, op_data, (filepath, resolved_src, ""), (dest_path, resolved_dest, ""))
         try:
             if not resolved_dest:
                 raise _SkippedWrite(f"Move aborted: the destination '{dest_path}' does not resolve to a physical path")
@@ -258,10 +252,7 @@ def _execute_single_vfs_op(workspace_id: str, op_type: str, filepath: str, conte
                 raise _SkippedWrite(f"Move aborted: source file missing on disk ({filepath})")
             _cache_evict(resolved_src, preserve_ancestors=True)
             _cache_evict(resolved_dest, preserve_ancestors=True)
-            os.makedirs(Path(resolved_dest).parent, exist_ok=True)
-            into_folder = os.path.isdir(resolved_dest) and not os.path.samefile(resolved_src, resolved_dest)  # onto itself: a rename in place
-            landing = os.path.join(resolved_dest, os.path.basename(os.path.normpath(resolved_src))) if into_folder else resolved_dest
-            shutil.move(resolved_src, resolved_dest)
+            landing = _guard.move_as_checked(resolved_src, resolved_dest, name_inside, dest_path)
             _ancestors.relocate(resolved_src, landing)  # only once it has moved, to where it landed (inside a folder)
         finally:
             _clear_pending_write(resolved_src, p_seq)  # after a failure, both paths are served from disk again
@@ -291,10 +282,29 @@ def _recheck(workspace_id: str, op: Dict[str, Any]) -> Optional[str]:
                                 lambda: volume_roots(workspace_id))
 
 
+def _refuse_if_changed(workspace_id: str, op: Dict[str, Any]) -> None:
+    """Raises when a recheck refuses the op: in a batch (execute_vfs_batch) that stops the batch, else only this write is skipped."""
+    why = _recheck(workspace_id, op)
+    if why:
+        raise (PermissionError if op.get("_batch") else _SkippedWrite)(f"Write refused at commit: {why}")
+
+
+def _run_hooks_and_recheck(workspace_id: str, op: Dict[str, Any], *writes: Tuple[str, Optional[str], str]) -> Optional[str]:
+    """Runs the pre_file_save hooks for each (filepath, resolved path, content) an op is about to write, on a copy of its data, then
+    rechecks the op. Returns the name its move takes inside the destination folder (None: it lands on the destination itself)."""
+    handed = {**op, "_identities": {**(op.get("_identities") or {})}}
+    name_inside = handed.pop(_guard.LANDS_INSIDE_AS, None)
+    for filepath, resolved_path, content in writes:
+        with contextlib.suppress(Exception):
+            hooks.emit('pre_file_save', workspace_id=workspace_id, filepath=filepath, resolved_path=resolved_path, content=content, data=handed)
+    _refuse_if_changed(workspace_id, op)
+    return name_inside
+
+
 def _stale_batch(workspace_id: str, ops: List[Dict[str, Any]]) -> bool:
     """A batch (execute_vfs_batch) is checked again whole before any of it runs; if any op's paths changed, every op is
     recorded as failed and none runs."""
-    stale = next(((op, why) for op in ops for why in [_recheck(workspace_id, op)] if why), None)
+    stale = next(((op, why) for op in ops for why in [_recheck(workspace_id, {**op})] if why), None)
     for op in ops if stale else []:
         why = f"Write refused at commit: {stale[1]}"
         _abandon_queued_op(workspace_id, op, why if op is stale[0] else f"not run: {why}")
@@ -305,14 +315,13 @@ def _run_queued_op(workspace_id: str, op_type: str, filepath: str, content: str,
     """Runs one queued op, after checking its paths still name the files its check saw, just before it runs; a skipped
     write is recorded under its ticket instead of raising, and a batch's (execute_vfs_batch) refusal stops the batch."""
     try:
+        op = {**op, "filepath": filepath}
         with frozen_roots(workspace_id):  # the write resolves against the roots it was rechecked with
-            why = _recheck(workspace_id, {**op, "filepath": filepath})
-            if why:
-                raise (PermissionError if op.get("_batch") else _SkippedWrite)(f"Write refused at commit: {why}")
+            _refuse_if_changed(workspace_id, op)
             _execute_single_vfs_op(workspace_id, op_type, filepath, content, op, ledger_rows, emitted_mutations)
     except _SkippedWrite as skipped:
         print(f"❌ [VFS Pipeline] {skipped}")
-        _abandon_queued_op(workspace_id, {**op, "filepath": filepath}, f"{type(skipped).__name__}: {skipped}")
+        _abandon_queued_op(workspace_id, op, f"{type(skipped).__name__}: {skipped}")
 
 
 def _abandon_queued_op(workspace_id: str, op: Dict[str, Any], error: str) -> None:
@@ -642,24 +651,19 @@ def execute_vfs_save(workspace_id, filepath, content, data=None):
     return {"status": "accepted", "message": f"File {filepath} queued for atomic background commit.", "ticket": data.get("_pending_seq")}
 def _commit_save(workspace_id, filepath, content, data, defer_events=False):
     """The commit worker's step that puts one queued save on disk (its only caller). Raises _SkippedWrite when the path
-    no longer resolves; the worker records that under the save's ticket."""
+    no longer resolves, or the refusal of the check after the hooks; the worker records either under the save's ticket."""
     data = data if isinstance(data, dict) else {}
-    resolved_path = _resolve_physical_path(filepath, workspace_id, data.get("is_absolute_artifact"))
-    p_seq = data.get("_pending_seq")
-
-    try:
-        hooks.emit('pre_file_save', workspace_id=workspace_id, filepath=filepath, resolved_path=resolved_path, content=content, data=data)
-    except Exception:
-        pass
-
+    p_seq, old_source, is_abs = data.get("_pending_seq"), data.get("delete_source"), data.get("is_absolute_artifact")
+    ignore_ledger = bool(is_abs or data.get("ignore_ledger"))
+    resolved_path = _resolve_physical_path(filepath, workspace_id, is_abs)
+    _run_hooks_and_recheck(workspace_id, data, (filepath, resolved_path, content))
     if not resolved_path:
         raise _SkippedWrite(f"Save aborted: unable to resolve the physical path for '{filepath}' on workspace '{workspace_id}'")
-    old_source = data.get("delete_source")
-    if old_source and old_source != filepath and not _resolve_physical_path(old_source, workspace_id, data.get("is_absolute_artifact")):
+    if old_source and old_source != filepath and not _resolve_physical_path(old_source, workspace_id, is_abs):
         raise _SkippedWrite(f"Save aborted: the old file '{old_source}' does not resolve to a physical path")
     is_new = not os.path.exists(resolved_path)
     # Idempotency Gatekeeper: Fast-path size + RAM cache check before touching disk
-    if not is_new and not data.get("delete_source"):
+    if not is_new and not old_source:
         if _is_file_identical(resolved_path, content, ignore_pending=True):
             _clear_pending_write(resolved_path, p_seq)
             if os.environ.get("AKASA_DEBUG") == "1":
@@ -676,31 +680,27 @@ def _commit_save(workspace_id, filepath, content, data, defer_events=False):
 
     saved_hash = compute_vfs_sha256(content)
     now_ts = time.time()
-    ignore_ledger = bool(data.get("is_absolute_artifact") or data.get("ignore_ledger"))
-    ledger_rows = []
-    emitted_mutations = []
+    ledger_rows, emitted_mutations, relocated_from = [], [], None
 
     if not ignore_ledger:
         ledger_rows.append((filepath, 'modified' if not is_new else 'added', now_ts))
-    delete_source = data.get("delete_source")
-    relocated_from = None
-    if delete_source and delete_source != filepath:
-        old_abs_path = _resolve_physical_path(delete_source, workspace_id, data.get("is_absolute_artifact"))
+    if old_source and old_source != filepath:
+        old_abs_path = _resolve_physical_path(old_source, workspace_id, is_abs)
         _clear_pending_write(old_abs_path, p_seq)
         if old_abs_path and os.path.exists(old_abs_path) and os.path.abspath(old_abs_path) != os.path.abspath(resolved_path):
             _cache_evict(old_abs_path, preserve_ancestors=True)
             os.remove(old_abs_path)
             _ancestors.relocate(old_abs_path, resolved_path)  # only once the old file is gone
             _ancestors.record(resolved_path, content)  # relocating replaced the bases recorded for the new content
-            relocated_from = delete_source
+            relocated_from = old_source
             emitted_mutations.append({
-                "filepath": delete_source,
+                "filepath": old_source,
                 "operation": "delete",
                 "relocated_to": filepath,
                 "ignore_ledger": ignore_ledger
             })
             if not ignore_ledger:
-                ledger_rows.append((delete_source, 'deleted', now_ts))
+                ledger_rows.append((old_source, 'deleted', now_ts))
 
     save_mut = {"filepath": filepath, "operation": "save", "base_hash": saved_hash, "ignore_ledger": ignore_ledger}
     if relocated_from:

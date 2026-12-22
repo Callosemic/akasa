@@ -133,7 +133,7 @@ class TestTicketsReportFailedWrites(_Sandbox):
     def test_a_failed_move_is_reported_and_both_paths_are_served_from_disk(self):
         """Fails on 0.14.0: no ticket; the source keeps its tombstone and the destination its unwritten content."""
         (self.root / "alpha" / "src.txt").write_text("moving", encoding="utf-8")
-        with patch.object(akasa_vfs.shutil, "move", side_effect=OSError("disk full")):
+        with patch.object(akasa_vfs._guard, "move_as_checked", side_effect=OSError("disk full")):
             ticket = self._ticket(execute_vfs_move("default", "vfs://alpha/src.txt", "vfs://alpha/dest.txt"))
             with self.assertRaises(akasa_vfs.VFSWriteError):
                 sync_vfs_barrier("default", seqs=[ticket])
@@ -230,7 +230,7 @@ class TestTicketsReviewRound(_Sandbox):
         src = self.root / "alpha" / "src.txt"
         src.write_text("base text", encoding="utf-8")
         base = record_vfs_ancestor("default", src.as_posix(), "base text")
-        with patch.object(akasa_vfs.shutil, "move", side_effect=OSError("disk full")):
+        with patch.object(akasa_vfs._guard, "move_as_checked", side_effect=OSError("disk full")):
             ticket = self._ticket(execute_vfs_move("default", "vfs://alpha/src.txt", "vfs://alpha/dest.txt"))
             with self.assertRaises(akasa_vfs.VFSWriteError):
                 sync_vfs_barrier("default", seqs=[ticket])

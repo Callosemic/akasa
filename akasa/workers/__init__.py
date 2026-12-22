@@ -898,6 +898,25 @@ register_callback("workers", "sweep_ephemeral_artifacts", sweep_ephemeral_artifa
 def _started_row(next_run_at, args_json):
     """The row a run started, as the metronome read it (None when not known: every running row of its id matches)."""
     return (next_run_at, args_json) if next_run_at is not None and (args_json is None or isinstance(args_json, str)) else None
+def _settle_started_row(job_id, source, outcome, ledger_ws, run_id, started, token, interval_ms=0, jitter_ms=0):
+    """Settles the row a run started, in the ledger it was started from: it waits for its next run, or is deleted with no
+    interval. Only the row this run started: one re-submitted, paused or started anew meanwhile is left to its own run.
+    Even while the workers stop: a stop leaves the row to this run (ADR 0020). A settle that fails leaves the row marked
+    running until a restart, so it is reported, saying whether the row was tried (Decisions 12-20 21:11)."""
+    failed_how = "it failed before its row was tried"
+    try:
+        actual_interval = interval_ms
+        if jitter_ms and jitter_ms > 0:
+            actual_interval += random.randint(-jitter_ms, jitter_ms)
+        conn = get_connection("workers", workspace_id=ledger_ws)
+        failed_how = "tried twice"
+        finish_scheduled_row(conn, job_id, run_id, next_run_at=time.time() + actual_interval / 1000.0 if interval_ms > 0 else None,
+                             started=started, token=token)
+    except Exception as e:
+        try:
+            hooks.emit_system_error(source=source, error_type="ScheduleNotSettled", message=f"Job '{job_id}' {outcome}, but its row couldn't be settled ({failed_how}): {e}. It stays marked running until a restart.", traceback=traceback.format_exc(), payload=json.dumps({"job_id": job_id}), workspace_id=ledger_ws)
+        except Exception: pass
+    close_thread_connections()
 def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_json, fallback_ws="default", run_id=None,
                  next_run_at=None, start=None):
     """Executes the mapped Python callback inside the ThreadPool ensuring contextual tenant forwarding."""
@@ -915,10 +934,10 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
     job_baggage = kwargs.pop("_baggage", None) if isinstance(kwargs, dict) else None
     if not is_extension_enabled(ext_name, target_ws):
         print(f"⚠️ [Worker] Extension '{ext_name}' is disabled in workspace '{target_ws}'. Dropping recurring job '{job_id}'.")
-        finish_scheduled_row(get_connection("workers", workspace_id=fallback_ws), job_id, run_id, next_run_at=None,
-                             started=_started_row(next_run_at, args_json), token=start)
-        close_thread_connections()
+        _settle_started_row(job_id, f"Cron:{ext_name}:{callback_name}", "was dropped (its extension is disabled)", fallback_ws,
+                            run_id, _started_row(next_run_at, args_json), start)
         return
+    outcome = "ran" if func else "was dropped (its callback isn't registered)"
     if func:
         try:
             sig = inspect.signature(func)
@@ -938,19 +957,8 @@ def _execute_job(job_id, ext_name, callback_name, interval_ms, jitter_ms, args_j
         print(f"⚠️ [Worker] Callback '{ext_name}:{callback_name}' not found for job {job_id}. Suspending job.")
         interval_ms = 0 # Force job deletion
 
-    try:  # even while the workers stop: a stop leaves the row to this run (ADR 0020)
-        actual_interval = interval_ms
-        if jitter_ms and jitter_ms > 0:
-            actual_interval += random.randint(-jitter_ms, jitter_ms)
-        # Only the row this run started settles: one re-submitted, paused or started anew meanwhile is left to its own run.
-        finish_scheduled_row(get_connection("workers", workspace_id=fallback_ws), job_id, run_id,  # its own ledger
-                             next_run_at=time.time() + actual_interval / 1000.0 if interval_ms > 0 else None,
-                             started=_started_row(next_run_at, args_json), token=start)
-    except Exception as e:  # tried twice: the row stays marked running until a restart, so say so (Decisions 12-20 21:11)
-        try:
-            hooks.emit_system_error(source=f"Cron:{ext_name}:{callback_name}", error_type="ScheduleNotSettled", message=f"Job '{job_id}' ran, but its row couldn't be settled (tried twice): {e}. It stays marked running until a restart.", traceback=traceback.format_exc(), payload=json.dumps({"job_id": job_id}), workspace_id=fallback_ws)
-        except Exception: pass
-    close_thread_connections()
+    _settle_started_row(job_id, f"Cron:{ext_name}:{callback_name}", outcome, fallback_ws, run_id, _started_row(next_run_at, args_json),
+                        start, interval_ms, jitter_ms)
 def _metronome_loop():
     """The unified Event Loop dispatcher supporting dynamic multi-tenancy with condition-variable sleep."""
     while not _shutdown_event.is_set():

@@ -307,16 +307,17 @@ def finish_scheduled_row(conn: Any, job_id: str, run_id: Optional[str], *, next_
     """A started row's run is done: the row it started (`started` is that row's next_run_at and arguments) waits for
     `next_run_at`, or is deleted when that is None, and its run ends. Only the start that owns the row (`token`)
     settles it, so a row replaced, paused, cancelled or started anew meanwhile is left to its own run. A settle that
-    fails is tried once more; if it fails again it raises, and the row stays this process's, marked running, until a
-    restart (Decisions 12-20 21:11: the caller reports it)."""
+    fails is tried once more, as a step of its own: the row's lock is free during the wait between the two, and the
+    second try asks again whether this start still owns the row. If that fails too it raises, and the row stays this
+    process's, marked running, until a restart (Decisions 12-20 21:11: the caller reports it)."""
     match, params = ("", ()) if started is None else (" AND next_run_at IS ? AND args_json IS ?", tuple(started))
     key = (_ledger_key(conn), job_id)
     try:
-        with _row_lock(conn, job_id):
-            with _LOCK:
-                if token is not None and _STARTED.get(key) != token:
-                    return  # a newer start owns the row now
-            for attempt in (1, 2):
+        for attempt in (1, 2):
+            with _row_lock(conn, job_id):
+                with _LOCK:
+                    if token is not None and _STARTED.get(key) != token:
+                        return  # a newer start owns the row now
                 try:
                     if next_run_at is None:
                         conn.execute(f"DELETE FROM jobs WHERE id=? AND status='running'{match}", (job_id, *params))
@@ -324,15 +325,15 @@ def finish_scheduled_row(conn: Any, job_id: str, run_id: Optional[str], *, next_
                         conn.execute(f"UPDATE jobs SET status='pending', next_run_at=? WHERE id=? AND status='running'"
                                      f"{match}", (next_run_at, job_id, *params))
                     conn.commit()
-                    break
+                    with _LOCK:  # only once it is settled: a re-queue meanwhile leaves it to this run
+                        _give_up(key, token)
+                    return
                 except Exception:
                     with contextlib.suppress(Exception):
                         conn.rollback()
                     if attempt == 2:
                         raise
-                    time.sleep(0.2)
-            with _LOCK:  # only once it is settled: a re-queue meanwhile leaves it to this run
-                _give_up(key, token)
+            time.sleep(0.2)
     finally:
         end_job_run(run_id)
 

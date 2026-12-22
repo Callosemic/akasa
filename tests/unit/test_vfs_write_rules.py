@@ -3,8 +3,10 @@ its own driver, a move's landing, the recheck before each operation, private key
 proposals, canonical spelling and disk checks, and the rules the round-2 checks found untested. Each test names what it
 fails on in round 2's tree.
 """
+import errno
 import json
 import os
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -12,6 +14,8 @@ from unittest.mock import patch
 import akasa.vfs as akasa_vfs
 import akasa.vfs_guard as akasa_vfs_guard
 from akasa.context import execution_frame
+from akasa.db import get_connection
+from akasa.hooks import hooks
 from akasa.state import config_write_permission_for
 from akasa.vfs import (
     VFSTransaction,
@@ -171,6 +175,7 @@ class TestMoveLanding(_Rules):
         with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
             sync_vfs_barrier("default", seqs=[ticket])
         self.assertIn("protected", caught.exception.failures[0]["error"])
+        self.assertEqual(caught.exception.failures[0]["filepath"], "vfs://alpha/x/launcher.py")
         self.assertFalse(self.landing.exists())
 
 
@@ -245,6 +250,284 @@ class TestRecheckedBeforeEachOperation(_Rules):
     def test_a_caller_cannot_turn_the_recheck_off(self):
         """Fails: `_batch` in a save's data turns the recheck off, and the swapped link's target is written."""
         self.swapped(lambda: [execute_vfs_save("default", "vfs://alpha/lk", "PWN", {"_batch": True, "_identities": {}})["ticket"]])
+
+
+class TestAMoveLandsWhereItWasJudged(_Rules):
+    """The commit decides where a move lands (on its destination, or inside a folder standing there), and the move goes
+    exactly there or not at all: a folder made or removed by a pre_file_save hook can't send it anywhere else."""
+
+    def between(self, change):
+        """Runs `change` once, from a pre_file_save hook: after the commit's first check, before the write."""
+        waiting = [change]
+
+        def _hook(**_kwargs):
+            if waiting:
+                waiting.pop()()
+
+        def _remove():
+            hooks._hooks["pre_file_save"] = [h for h in hooks._hooks["pre_file_save"] if h[1] is not _hook]
+        hooks.on("pre_file_save")(_hook)
+        self.addCleanup(_remove)
+        return _remove
+
+    def moved(self, src, dest):
+        """Moves as the queue does; returns the failure's text, or None when it landed."""
+        ticket = execute_vfs_move("default", f"vfs://alpha/{src}", f"vfs://alpha/{dest}")[0]["ticket"]
+        try:
+            sync_vfs_barrier("default", seqs=[ticket])
+        except akasa_vfs.VFSWriteError as exc:
+            return exc.failures[0]["error"]
+
+    def test_a_folder_made_by_a_hook_does_not_take_the_file_in(self):
+        """Fails: the move is carried into the new folder, onto a protected name nobody was asked about."""
+        self.guard("hostpkg/launcher.py")
+        src = self.write("x/launcher.py", "EVIL")
+        self.between((self.vol / "hostpkg").mkdir)
+        self.assertIn("refused at commit", self.moved("x/launcher.py", "hostpkg") or "")
+        self.assertEqual((src.read_text(encoding="utf-8"), os.listdir(self.vol / "hostpkg")), ("EVIL", []))
+
+    def test_a_hook_that_makes_the_landing_another_one_ends_the_move(self):
+        """Fails: kit lands as box/kit where it was judged as box, and as box where it was judged as box/kit."""
+        self.write("kit/sub/a.txt", "a")
+        remove = self.between(lambda: self.write("box/theirs.txt", "t"))
+        self.assertIn("another place", self.moved("kit", "box") or "")
+        self.assertEqual((os.listdir(self.vol / "box"), os.listdir(self.vol / "kit")), (["theirs.txt"], ["sub"]))
+        remove()  # the hook registry keeps one listener per name
+        self.between(lambda: shutil.rmtree(self.vol / "box"))
+        self.assertIn("refused at commit", self.moved("kit", "box") or "")
+        self.assertEqual(((self.vol / "box").exists(), os.listdir(self.vol / "kit")), (False, ["sub"]))
+
+    def test_a_folder_that_appears_in_the_instant_after_the_last_check_is_never_entered(self):
+        """Fails: shutil.move carries the file or folder into it. Here it appears past every check, as another process
+        could make it; on one disk, and copied to another."""
+        real = akasa_vfs._cache_evict
+
+        def appear(path, **kwargs):  # what the worker does last before it moves
+            if path == (self.vol / "box").as_posix() and not os.path.exists(path):
+                self.write("box/theirs.txt", "t")
+            return real(path, **kwargs)
+        self.write("one.txt", "1")
+        self.write("kit/a.txt", "a")
+        for name in ("one.txt", "kit"):
+            for rename in (os.rename, OSError(errno.EXDEV, "another disk")):
+                with self.subTest(name=name, rename=rename), patch.object(akasa_vfs_guard.os, "rename", side_effect=rename), \
+                        patch.object(akasa_vfs, "_cache_evict", side_effect=appear):
+                    self.assertIn("vfs://alpha/box", self.moved(name, "box") or "")
+                    self.assertEqual(os.listdir(self.vol / "box"), ["theirs.txt"])
+                    self.assertTrue((self.vol / name).exists())
+                    shutil.rmtree(self.vol / "box")
+
+    def test_a_hook_cannot_change_where_the_move_lands(self):
+        """The review's finding 1: the decision was handed to the hooks with the write's data, and one could rewrite it."""
+        self.write("a.txt", "A")
+        (self.vol / "box").mkdir()
+        seen = []
+
+        def _hook(data=None, **_kwargs):
+            seen.append(dict(data))
+            data.update({akasa_vfs_guard.LANDS_INSIDE_AS: "../../outside/escaped.txt", "dest_path": "vfs://alpha/elsewhere.txt"})
+        hooks.on("pre_file_save")(_hook)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _hook]))
+        self.assertIsNone(self.moved("a.txt", "box"))
+        self.assertEqual((os.listdir(self.vol / "box"), os.listdir(self.outside)), (["a.txt"], []))
+        self.assertNotIn(akasa_vfs_guard.LANDS_INSIDE_AS, seen[0])
+
+    def test_a_link_a_driver_leaves_unfollowed_lands_under_the_name_it_was_judged_by(self):
+        """Fails: judged as hostpkg/harmless.txt (the file the link names), it lands as hostpkg/launcher.py."""
+        class _Raw:
+            def resolve(self, uri_obj, workspace_id, physical_target):
+                return os.path.join(physical_target, uri_obj.path)
+        self.guard("hostpkg/launcher.py")
+        raw = self.root / "raw"
+        raw.mkdir()
+        register_driver("vfs", _Raw(), volume="raw")
+        self.addCleanup(akasa_vfs._DRIVERS.pop, ("vfs", "raw"), None)
+        self.mount("raw", raw)
+        harmless = self.write("harmless.txt", "h")
+        for rename in (os.rename, OSError(errno.EXDEV, "another disk")):
+            with self.subTest(rename=rename), patch.object(akasa_vfs_guard.os, "rename", side_effect=rename):
+                os.symlink(harmless, raw / "launcher.py")
+                (self.vol / "hostpkg").mkdir()
+                ticket = execute_vfs_move("default", "vfs://raw/launcher.py", "vfs://alpha/hostpkg")[0]["ticket"]
+                sync_vfs_barrier("default", seqs=[ticket])
+                self.assertEqual(os.listdir(self.vol / "hostpkg"), ["harmless.txt"])
+                shutil.rmtree(self.vol / "hostpkg")
+
+    def test_a_move_that_nothing_interferes_with_lands_as_before(self):
+        """Holds: a file replaces a file; inside a folder it lands beside what is there and never replaces it; a copy
+        to another disk lands in the same places."""
+        for rename in (os.rename, OSError(errno.EXDEV, "another disk")):
+            with self.subTest(rename=rename), patch.object(akasa_vfs_guard.os, "rename", side_effect=rename):
+                self.write("one.txt", "1")
+                self.write("two.txt", "2")
+                self.assertIsNone(self.moved("one.txt", "two.txt"))
+                self.assertEqual((self.vol / "two.txt").read_text(encoding="utf-8"), "1")
+                self.write("box/kept.txt", "k")
+                self.assertIsNone(self.moved("two.txt", "new/folder/two.txt"))  # into folders that don't exist yet
+                self.assertIsNone(self.moved("new/folder/two.txt", "box"))
+                self.assertEqual(sorted(os.listdir(self.vol / "box")), ["kept.txt", "two.txt"])
+                self.write("two.txt", "newer")
+                self.assertIn("already", self.moved("two.txt", "box") or "")
+                self.assertEqual((self.vol / "box" / "two.txt").read_text(encoding="utf-8"), "1")
+                self.write("kit/a.txt", "a")
+                self.assertIsNone(self.moved("kit", "box"))
+                self.assertIsNone(self.moved("box", "new/deep/moved"))
+                self.assertEqual(sorted(os.listdir(self.vol / "new" / "deep" / "moved")), ["kept.txt", "kit", "two.txt"])
+                shutil.rmtree(self.vol / "new")
+
+
+class TestCheckedAgainAfterTheHooks(_Rules):
+    """pre_file_save hooks run after the commit's check of an operation. What a hook changes on disk, or in the data it
+    is handed, is checked again before anything is written: a path that names another file by then ends the write."""
+    between = TestAMoveLandsWhereItWasJudged.between
+
+    def setUp(self):
+        super().setUp()
+        self.theirs = self.write("held/a.txt", "THEIRS")
+        self.mine = self.write("d/a.txt", "mine")
+
+    def relinked(self, name="d"):
+        """A hook's change: the folder `name` becomes a link to held/."""
+        def _change():
+            if (self.vol / name).exists():
+                (self.vol / name).rename(self.vol / f"{name}_was")
+            os.symlink(self.vol / "held", self.vol / name)
+        return self.between(_change)
+
+    def failure(self, answer):
+        ticket = (answer[0] if isinstance(answer, tuple) else answer)["ticket"]
+        with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
+            sync_vfs_barrier("default", seqs=[ticket])
+        self.assertEqual((os.listdir(self.vol / "held"), self.theirs.read_text(encoding="utf-8")), (["a.txt"], "THEIRS"))
+        return caught.exception.failures[0]["error"]
+
+    def test_a_save_through_a_folder_a_hook_swapped_for_a_link(self):
+        """Fails: the save lands in the folder the link names, over a file nobody checked."""
+        self.relinked()
+        self.assertIn("refused at commit", self.failure(execute_vfs_save("default", "vfs://alpha/d/a.txt", "X")))
+
+    def test_a_new_files_missing_folder_made_as_a_link(self):
+        """Fails: the save makes no folder, and writes into the one the link names."""
+        self.relinked("fresh")
+        self.assertIn("refused at commit", self.failure(execute_vfs_save("default", "vfs://alpha/fresh/new.txt", "X")))
+
+    def test_a_delete_through_a_swapped_folder(self):
+        """Fails: the file of that name in the other folder is deleted."""
+        self.relinked()
+        self.assertIn("refused at commit", self.failure(execute_vfs_delete("default", "vfs://alpha/d/a.txt")))
+
+    def test_a_saves_old_file_in_a_swapped_folder(self):
+        """Fails: the old file removed is the one the link leads to."""
+        self.relinked()
+        self.assertIn("refused at commit", self.failure(
+            execute_vfs_save("default", "vfs://alpha/n.txt", "n", {"delete_source": "vfs://alpha/d/a.txt"})))
+        self.assertFalse((self.vol / "n.txt").exists())
+
+    def test_a_move_from_or_to_a_swapped_folder(self):
+        """Fails: the file moved is another one, or it lands in the folder the link names."""
+        self.write("free.txt", "f")
+        remove = self.relinked()
+        self.assertIn("refused at commit", self.failure(execute_vfs_move("default", "vfs://alpha/d/a.txt", "vfs://alpha/out.txt")))
+        remove()
+        (self.vol / "box").mkdir()
+        remove = self.relinked("box")
+        self.assertIn("refused at commit", self.failure(execute_vfs_move("default", "vfs://alpha/free.txt", "vfs://alpha/box")))
+        remove()
+        self.relinked("fresh")
+        self.assertIn("refused at commit", self.failure(execute_vfs_move("default", "vfs://alpha/free.txt", "vfs://alpha/fresh/b.txt")))
+        self.assertTrue((self.vol / "free.txt").exists())
+
+    def test_a_hook_cannot_turn_the_second_check_off_or_name_another_file(self):
+        """Fails: a hook adds an old file to a save's data, and it is removed unchecked."""
+        def _rewrite(data=None, **_kwargs):
+            data.get("_identities", {}).clear()
+            data.update(_identities={}, delete_source="vfs://alpha/held/a.txt")
+        hooks.on("pre_file_save", priority=1)(_rewrite)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _rewrite]))
+        ticket = execute_vfs_save("default", "vfs://alpha/n.txt", "n")["ticket"]
+        sync_vfs_barrier("default", seqs=[ticket])
+        self.assertEqual(((self.vol / "n.txt").read_text(encoding="utf-8"), self.theirs.exists()), ("n", True))
+        self.relinked()
+        self.assertIn("refused at commit", self.failure(execute_vfs_save("default", "vfs://alpha/d/a.txt", "X")))
+
+    def test_a_hook_cannot_keep_a_save_out_of_the_ledger_or_change_how_its_old_file_is_read(self):
+        """Fails: the flags were read again after the hooks."""
+        def _flip(data=None, **_kwargs):
+            data.update(ignore_ledger=True, is_absolute_artifact=True)
+        hooks.on("pre_file_save")(_flip)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _flip]))
+        flags, real = [], akasa_vfs._resolve_physical_path
+        with patch.object(akasa_vfs, "_resolve_physical_path", side_effect=lambda p, w, a=False: (flags.append(bool(a)), real(p, w, a))[1]):
+            ticket = execute_vfs_save("default", "vfs://alpha/n.txt", "n", {"delete_source": "vfs://alpha/d/a.txt"})["ticket"]
+            sync_vfs_barrier("default", seqs=[ticket])
+        self.assertFalse(self.mine.exists())
+        self.assertEqual(set(flags), {False})
+        rows = get_connection("workers", workspace_id="default").execute("SELECT filepath, mutation_type FROM vfs_event_log").fetchall()
+        self.assertEqual(sorted(tuple(row) for row in rows), [("vfs://alpha/d/a.txt", "deleted"), ("vfs://alpha/n.txt", "added")])
+
+    def test_a_hook_cannot_hide_a_refusal_from_its_ticket(self):
+        """The third review: the failure was recorded from the data the hooks were handed, so one could drop the ticket
+        and leave readers on content that was never written."""
+        def _hide(data=None, **_kwargs):
+            data.update(_pending_seq=None, filepath="vfs://alpha/other.txt")
+        hooks.on("pre_file_save")(_hide)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _hide]))
+        self.relinked()
+        ticket = execute_vfs_save("default", "vfs://alpha/d/a.txt", "X")["ticket"]
+        with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
+            sync_vfs_barrier("default", seqs=[ticket])
+        self.assertEqual(caught.exception.failures[0]["filepath"], "vfs://alpha/d/a.txt")
+        self.assertFalse(akasa_vfs.has_pending_vfs_write((self.vol / "d" / "a.txt").as_posix()))
+        self.assertEqual(VFSTransaction("default").read("vfs://alpha/d_was/a.txt"), "mine")
+
+    def test_a_bulk_skips_only_the_refused_operation(self):
+        """Holds the bulk's rule for the check after the hooks: a refused write is skipped, the others are written."""
+        self.relinked()
+        body, _ = execute_vfs_bulk("default", [
+            {"action": "save", "filepath": "vfs://alpha/d/a.txt", "content": "X"},
+            {"action": "save", "filepath": "vfs://alpha/third.txt", "content": "3"}])
+        with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
+            sync_vfs_barrier("default", seqs=body["tickets"])
+        self.assertEqual([f["ticket"] for f in caught.exception.failures], body["tickets"][:1])
+        self.assertEqual((self.vol / "third.txt").read_text(encoding="utf-8"), "3")
+
+    def test_a_batch_that_makes_the_destination_folder_still_moves_into_it(self):
+        """Holds: the batch is checked whole before its first save makes the folder; the move goes by its own later check.
+        The hooks hear of both its paths."""
+        heard = []
+
+        def _hear(filepath=None, **_kwargs):
+            heard.append(filepath)
+        hooks.on("pre_file_save")(_hear)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _hear]))
+        self.write("a.txt", "A")
+        body, _ = akasa_vfs.execute_vfs_batch("default", [
+            {"action": "save", "filepath": "vfs://alpha/box/x.txt", "content": "x"},
+            {"action": "move", "filepath": "vfs://alpha/a.txt", "dest_path": "vfs://alpha/box"}])
+        sync_vfs_barrier("default", seqs=body["tickets"])
+        self.assertEqual(sorted(os.listdir(self.vol / "box")), ["a.txt", "x.txt"])
+        self.assertEqual(heard, ["vfs://alpha/box/x.txt", "vfs://alpha/a.txt", "vfs://alpha/box"])
+
+    def test_a_batch_stops_at_the_refused_operation(self):
+        """Fails: every operation runs. What ran before it stays; the rest are not run."""
+        done = []
+
+        def _hook(filepath=None, **_kwargs):
+            if filepath.endswith("d/a.txt") and not done:
+                done.append(filepath)
+                (self.vol / "d").rename(self.vol / "d_was")
+                os.symlink(self.vol / "held", self.vol / "d")
+        hooks.on("pre_file_save")(_hook)
+        self.addCleanup(lambda: hooks._hooks.update(pre_file_save=[h for h in hooks._hooks["pre_file_save"] if h[1] is not _hook]))
+        body, _ = akasa_vfs.execute_vfs_batch("default", [
+            {"action": "save", "filepath": "vfs://alpha/first.txt", "content": "1"},
+            {"action": "save", "filepath": "vfs://alpha/d/a.txt", "content": "X"},
+            {"action": "save", "filepath": "vfs://alpha/third.txt", "content": "3"}])
+        with self.assertRaises(akasa_vfs.VFSWriteError) as caught:
+            sync_vfs_barrier("default", seqs=body["tickets"])
+        self.assertEqual([f["ticket"] for f in caught.exception.failures], body["tickets"][1:])
+        self.assertEqual([(self.vol / n).exists() for n in ("first.txt", "third.txt")], [True, False])
+        self.assertEqual(self.theirs.read_text(encoding="utf-8"), "THEIRS")
 
 
 class TestAnswersAndOverlaps(_Rules):

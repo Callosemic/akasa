@@ -5,6 +5,7 @@ execute_confirmed_protected_write stays there because it writes through execute_
 """
 import contextvars
 import os
+import shutil
 import time
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -380,13 +381,35 @@ def carried(check: Dict[str, Any]) -> Dict[str, str]:
 
 
 _DEST_WAS_FOLDER = "dest_was_folder"
+LANDS_INSIDE_AS = "_lands_inside_as"  # set on a queued move by its recheck: its name inside a destination folder, or None
+
+
+def move_as_checked(src: str, dest: str, name_inside: Optional[str], named: str) -> str:
+    """Carries out a queued move and returns where it landed: exactly where the recheck decided (`name_inside` is its
+    LANDS_INSIDE_AS), whatever folder has come or gone at the destination since. `named` is the destination as the
+    caller named it. Unlike shutil.move alone, nothing is ever carried into a folder that has come to stand there: that
+    is an error (a folder moved onto an empty one may replace it). On one disk the move is one step (a rename); to
+    another disk the file or folder is copied, then removed, after one more look for such a folder."""
+    landing = os.path.join(dest, name_inside) if name_inside else dest
+    if name_inside and os.path.exists(landing):
+        raise FileExistsError(f"Move aborted: '{named}' already holds '{name_inside}'")
+    os.makedirs(os.path.dirname(landing), exist_ok=True)
+    try:
+        os.rename(src, landing)
+    except OSError as exc:
+        if os.path.isdir(landing):
+            raise FileExistsError(f"Move aborted: a folder now stands where '{named}' was to land") from exc
+        shutil.move(src, landing)
+    return landing
 
 
 def recheck_write(op: Dict[str, Any], locate: Callable[[str, bool], Any], roots: Callable[[], Iterable[Any]] = list) -> Optional[str]:
     """At commit: why an operation's paths no longer name the files its check saw (the identities it carries as
     `_identities`), or None when each still does. A link swapped, or a folder replaced, after the check is caught here;
     so is a delete or move of what is now a volume's root (`roots`, read now: a volume mounted since the check counts)
-    and a move that would now land on a protected target."""
+    and a move that would now land on a protected target. Where a move lands is decided by an op's first
+    recheck and left on `op` (LANDS_INSIDE_AS) for the move itself to follow; a later recheck that finds another place
+    refuses it."""
     checked, checked_now = op.get("_identities") or {}, {}
     for role, path in _op_paths(op):
         if role not in checked:
@@ -402,10 +425,14 @@ def recheck_write(op: Dict[str, Any], locate: Callable[[str, bool], Any], roots:
     if root:
         return root[1]
     src, dest = checked_now.get("filepath"), checked_now.get("dest_path")
-    if checked.get(_DEST_WAS_FOLDER) and dest is not None and not os.path.isdir(dest.real):  # it would land elsewhere
+    into_folder = dest is not None and os.path.isdir(dest.real)
+    if checked.get(_DEST_WAS_FOLDER) and dest is not None and not into_folder:  # it would land elsewhere
         return f"the destination '{op.get('dest_path')}' is no longer a folder"
     if op.get("action") == "move" and src is not None and dest is not None:  # the landing, worked out again on today's disk
-        landing = os.path.join(dest.real, os.path.basename(src.real)) if os.path.isdir(dest.real) else dest.real
+        name_inside = os.path.basename(src.real) if into_folder and src != dest else None  # onto itself: a rename in place
+        if op.setdefault(LANDS_INSIDE_AS, name_inside) != name_inside:  # decided by an earlier recheck of this op
+            return f"the move of '{op.get('filepath')}' would now land in another place than when it was checked"
+        landing = os.path.join(dest.real, name_inside) if name_inside else dest.real
         if _lands_protected(src.real, landing):
             return f"the move of '{op.get('filepath')}' now lands on a protected target"
     return None
