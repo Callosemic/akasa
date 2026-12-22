@@ -260,6 +260,9 @@ akasa/
 │   │   └── def reset()             # Clears all historical file revisions from the ancestor cache.
 │   ├── vfs_guard.py                # The write guards (protected targets, the protected-write handler, the configuration gate) move out of vfs.py, as planned in Part 5 of the de...
 │   │   ├── def register_protected_vfs_targets() # DI Interface: Host OS registers protected (namespace, basename) pairs that VFS mutations must refuse.
+│   │   ├── def register_protected_volumes() # DI Interface: Host OS registers volumes (such as 'ctx://prompts') whose files only a person writes directly.
+│   │   ├── def register_protected_folders(source) # DI Interface: like register_protected_volumes, for real folders that aren't volumes of their own (the places a host's loaders read the same...
+│   │   ├── def forget_protected_folders() # Drops the folder lists kept for the folder check (a VFS reset, a new source).
 │   │   ├── def set_vfs_write_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the configuration gate (Layers 2 and 3).
 │   │   ├── def authorize_vfs_write() # The configuration and secret gate every VFS write passes, for a host that writes a file outside the VFS: hands the authorizer each path's identity, refuses a path with none.
 │   │   ├── def set_vfs_read_authorizer(authorizer_fn) # DI Interface: Ring 2 state binds the read gate.
@@ -387,6 +390,7 @@ akasa/
 │       ├── 0018_write_tickets_and_write_outcomes.md # ADR 0018, Write Tickets and Write Outcomes: every queued write has a ticket; a write that didn't land is failed, refused or held; writers that promise a result raise.
 │       ├── 0019_file_identity_one_write_door_and_mount_generation.md # ADR 0019: File Identity, Mount-Table Generation, and the One Write Door.
 │       ├── 0020_leases.md          # ADR 0020: leases: three invariants (a hold belongs to a run, a lease has instances, a lapse is a fact of time), the sweep table, run deadlin...
+│       ├── 0021_protected_volumes.md # ADR 0021: protected volumes and folders.
 │       ├── archived/               # Baseline architectural decisions assimilated into kernel
 │       │   ├── 0001_domain_agnostic_ioc_and_process_sandboxing.md # ADR 0001: Domain-Agnostic Inversion of Control & Process Sandboxing
 │       │   ├── 0002_thread_safe_caching_sse_bus_and_vfs_barriers.md # ADR 0002: Thread-Safe Caching, SSE Event Bus, and Non-Blocking VFS Barriers
@@ -479,6 +483,8 @@ akasa/
         │   └── class TestProcessTreeTimeout(unittest.TestCase) # Verifies that process tree timeouts kill the entire subtree and validates specific process execution rules.
         ├── test_protected_vfs_targets.py # Tests for host-registered protected VFS targets: whole-segment matching and import-shadowing paths
         │   └── class TestProtectedVfsTargets(unittest.TestCase) # register_protected_vfs_targets protects a module, everything that would shadow it, and nothing else.
+        ├── test_protected_volumes.py # Protected volumes and folders, by origin and every spelling.
+        │   └── class TestProtectedVolumes(unittest.TestCase)
         ├── test_protected_write_handler.py # Tests for the protected write handler, confirmed protected writes, and execution-frame origins (defaults, inheritance, jobs)
         │   ├── class TestProtectedWriteHandler(unittest.TestCase) # Verifies handler-based mutation blocking, confirmation workflows, and transaction-based operation handling.
         │   └── class TestExecutionFrameOrigin(unittest.TestCase) # Tests transport defaults, explicit origin setting, frame inheritance, and worker job origin propagation.

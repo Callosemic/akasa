@@ -126,6 +126,7 @@ Akasa assumes a **single trusted user per daemon**. An authenticated session hol
 * **Fail-closed proxy detection:** `classify_peer()` treats any forwarding header (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`, or one the host registers) as proxied, so a proxy can never inherit localhost trust. Only the rightmost `X-Forwarded-For` hop is trusted as the client address. Host code must not read these headers itself (`FORWARDED_HEADER_MEMBRANE`).
 * **Host validation:** requests whose Host is not loopback, a registered trusted suffix or an explicitly allowed hostname are rejected with `421 Misdirected Request`, which blocks DNS-rebinding attacks.
 * **Protected files:** files a host registers with `register_protected_vfs_targets()` cannot be modified through the VFS.
+* **Protected volumes:** in a volume a host registers with `register_protected_volumes()`, only a person writes directly; anyone else's change goes to the host's protected-write handler. `register_protected_folders()` does the same for folders that aren't volumes.
 * **Child processes:** `execute_binary()` strips the session token from every child's environment.
 * **Secrets:** secure settings are encrypted at rest with Fernet. The master key lives in `~/<control_dir>/master_key.txt`, outside the workspace, and can be rotated.
 

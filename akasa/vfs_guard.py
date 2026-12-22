@@ -5,10 +5,11 @@ execute_confirmed_protected_write stays there because it writes through execute_
 """
 import contextvars
 import os
+import time
 from pathlib import PurePosixPath
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, Union
 
-from akasa.context import get_current_frame, get_current_origin
+from akasa.context import get_current_frame, get_current_origin, origin_class
 from akasa.vfs_identity import FileIdentity, UnresolvablePath, _identity_of_physical
 from akasa.vfs_router import path_identity
 
@@ -30,6 +31,79 @@ def register_protected_vfs_targets(*targets: Union[str, Tuple[str, str]]) -> Non
                 _PROTECTED_VFS_TARGETS.add((ns, base))
             else:
                 _PROTECTED_VFS_TARGETS.add(("", norm))
+
+
+_PROTECTED_VOLUMES: Set[str] = set()
+
+
+def register_protected_volumes(*volumes: str) -> None:
+    """DI Interface: Host OS registers volumes (such as 'ctx://prompts') whose files only a person writes directly. A
+    save, move or delete that writes a file in one, from any origin but a person's, goes to the protected-write handler
+    like a protected target; a person's own writes there are ordinary writes. Matched by the file's identity (the
+    volume it lives in), so every spelling of a path into the volume counts."""
+    for volume in volumes:
+        norm = str(volume or "").strip().rstrip("/").lower()
+        if norm:
+            _PROTECTED_VOLUMES.add(norm)
+
+
+_PROTECTED_FOLDER_SOURCES: List[Callable[[str], Iterable[str]]] = []
+_FOLDER_IDENTITIES: Dict[str, Tuple[float, List[str]]] = {}  # workspace -> (when, the folders' identities)
+_FOLDER_IDENTITY_SECONDS = 1.0  # the hosts' folder lists are read again at most once a second
+
+
+def register_protected_folders(source: Callable[[str], Iterable[str]]) -> None:
+    """DI Interface: like register_protected_volumes, for real folders that aren't volumes of their own (the places a
+    host's loaders read the same configuration from: templates, legacy folders). `source(workspace_id)` names them,
+    whether or not they exist yet; it is read again at most once a second, and at a VFS reset. A write whose identity
+    lies in one, or a delete or move of a folder holding one, from any origin but a person's, goes to the
+    protected-write handler."""
+    if source not in _PROTECTED_FOLDER_SOURCES:
+        _PROTECTED_FOLDER_SOURCES.append(source)
+    forget_protected_folders()
+
+
+def forget_protected_folders() -> None:
+    """Drops the folder lists kept for the folder check (a VFS reset, a new source)."""
+    _FOLDER_IDENTITIES.clear()
+
+
+def _protected_folder_identities(workspace_id: str) -> List[str]:
+    """The registered folders' identities for `workspace_id`, kept for up to a second: a write is checked against
+    about a hundred folders, and resolving them every time cost more than the write."""
+    now = time.monotonic()
+    cached = _FOLDER_IDENTITIES.get(workspace_id)
+    if cached is None or now - cached[0] >= _FOLDER_IDENTITY_SECONDS:
+        found = []
+        for source in list(_PROTECTED_FOLDER_SOURCES):
+            for folder in source(workspace_id) or ():
+                try:
+                    found.append(str(path_identity(str(folder), workspace_id)).rstrip("/"))
+                except UnresolvablePath:
+                    continue
+        cached = _FOLDER_IDENTITIES[workspace_id] = (now, found)
+    return cached[1]
+
+
+def _in_protected_folder(ident: FileIdentity, workspace_id: Optional[str] = None) -> bool:
+    """True when `ident` lies in a registered folder or holds one (a delete or move of its parent), by the folders of
+    the write's workspace and of the frame's (a host rule may exempt by the frame's, so both count). Compared as
+    identities (whole path segments), like FileIdentity.contains, without building a path per folder."""
+    frame_wid = getattr(get_current_frame(), "workspace_id", None) or "default"
+    inner = str(ident).rstrip("/")
+    return any(inner == folder or inner.startswith(folder + "/") or folder.startswith(inner + "/")
+               for wid in dict.fromkeys([workspace_id or frame_wid, frame_wid]) for folder in _protected_folder_identities(wid))
+
+
+def _in_protected_volume(ident: Optional[FileIdentity], workspace_id: Optional[str] = None) -> bool:
+    """True when `ident` lies in a protected volume or folder (or holds a protected folder) and the active origin is
+    not a person's, unless a confirmed protected write is in progress."""
+    if ident is None or not (_PROTECTED_VOLUMES or _PROTECTED_FOLDER_SOURCES) or _CONFIRMED_PROTECTED_WRITE.get():
+        return False
+    if origin_class(get_current_origin()) == "human":
+        return False
+    return (str(getattr(ident, "volume", None) or "").rstrip("/").lower() in _PROTECTED_VOLUMES
+            or _in_protected_folder(ident, workspace_id))
 
 
 _WRITE_AUTHORIZER: Optional[Callable[..., None]] = None
@@ -93,7 +167,8 @@ _PROTECTED_WRITE_MESSAGE = "Refusing to modify a host-protected file (registered
 
 def _protected_segment_match(segments: List[str], ns_segments: List[str], protected_base: str) -> bool:
     """True when `segments` names `protected_base` or an import-shadowing variant within `ns_segments`."""
-    stem = protected_base.rsplit(".", 1)[0] if "." in protected_base else protected_base
+    # A dot-led name (".flag_file") has no stem of its own: its stem would be "", and every dot file would match.
+    stem = protected_base.rsplit(".", 1)[0] if "." in protected_base.lstrip(".") else protected_base
     for idx, seg in enumerate(segments):
         is_file = idx == len(segments) - 1
         hit = seg == protected_base or (seg == stem and not is_file) or seg.startswith(stem + ".")
@@ -231,7 +306,7 @@ def check_write_batch(workspace_id: str, operations: List[Dict[str, Any]], locat
     if gate:
         _gate_batch(checks)
     for check in checks:
-        check["protected"] = _protected_paths(check["op"], check["identities"], check["landing"])
+        check["protected"] = _protected_paths(check["op"], check["identities"], check["landing"], workspace_id)
     return checks
 
 
@@ -365,13 +440,15 @@ def _refuse_overlaps(checks: List[Dict[str, Any]]) -> None:
             _refuse(check, check["op"]["filepath"], "overlap", f"'{check['op']['filepath']}' covers another operation's file in this batch")
 
 
-def _protected_paths(op: Dict[str, Any], identities: Dict[str, Any], landing: Optional[FileIdentity] = None) -> List[str]:
+def _protected_paths(op: Dict[str, Any], identities: Dict[str, Any], landing: Optional[FileIdentity] = None,
+                     workspace_id: Optional[str] = None) -> List[str]:
     """The paths of an operation that touch a protected target: by the path, its identity, what a removed folder holds,
-    and where a move's file or folder contents land."""
+    and where a move's file or folder contents land; and, for any origin but a person's, the paths whose identity lies
+    in a protected volume."""
     named, hits = dict(_op_paths(op)), []
     for role, path in named.items():
         ident = identities.get(role)
-        hit = _protected_hit(path, ident)
+        hit = _protected_hit(path, ident) or _in_protected_volume(ident, workspace_id)
         if not hit and ident is not None and role in _removed_roles(op) and os.path.isdir(ident.real):
             hit = any(_protected_hit(inner) for inner, _rel in _beneath(ident.real))
         if hit:

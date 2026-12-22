@@ -42,15 +42,14 @@ from akasa.vfs_view import (  # re-exported: hosts and tests use these names fro
 )
 from akasa.vfs_guard import (  # re-exported: hosts and tests use these names from akasa.vfs
     authorize_vfs_read, authorize_vfs_write,
-    _CONFIRMED_PROTECTED_WRITE,
-    _PROTECTED_VFS_TARGETS,
-    _PROTECTED_WRITE_MESSAGE,
+    _CONFIRMED_PROTECTED_WRITE, _in_protected_volume,
+    _PROTECTED_VFS_TARGETS, _PROTECTED_WRITE_MESSAGE,
     VFSBatchRefused,
     _authorize_read, _authorize_write,
     _is_s8_protected_target,
     _protected_hit,
     _route_protected_mutation,
-    register_protected_vfs_targets,
+    register_protected_folders, register_protected_volumes, register_protected_vfs_targets,
     set_protected_write_handler,
     set_vfs_write_authorizer,
 )
@@ -76,6 +75,7 @@ def reset() -> None:
     _tickets.reset(dropped_upto=issued)  # tickets issued before the reset now read as of unknown outcome
     _ancestors.reset()
     _identity.reset()
+    _guard.forget_protected_folders()
 
 
 def compute_vfs_sha256(text: str) -> str:
@@ -469,14 +469,14 @@ def stop_vfs_pipeline(**kwargs):
 
 def is_protected_vfs_target(filepath: Optional[str], workspace_id: Optional[str] = None, is_absolute_artifact: bool = False) -> bool:
     """True when `filepath` or its identity (the file a URI names in `workspace_id`, or a host path with its links
-    followed) is a host-protected target or would shadow one."""
+    followed) is a host-protected target or would shadow one, or, for any origin but a person's, is in a protected volume."""
     if not filepath:
         return False
     try:
         ident = file_identity(filepath, workspace_id, is_absolute_artifact) if workspace_id else path_identity(filepath)
     except UnresolvablePath:
         ident = None
-    return _is_s8_protected_target(filepath, ident)
+    return _is_s8_protected_target(filepath, ident) or _in_protected_volume(ident, workspace_id)
 
 
 def execute_confirmed_protected_write(

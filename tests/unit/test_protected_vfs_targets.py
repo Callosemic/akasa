@@ -50,6 +50,14 @@ class TestProtectedVfsTargets(unittest.TestCase):
         ):
             self.assert_protected(path, False)
 
+    def test_a_dot_led_name_protects_itself_and_no_other_dot_file(self):
+        """A host's dot-led file name (12-22): its stem was "", so every dot file beside it read as protected."""
+        akasa_vfs.register_protected_vfs_targets((".ctl", ".flag_file"))
+        for path in ("/w/.ctl/.flag_file", "/w/.ctl/.flag_file/x", "/w/.ctl/.flag_file.bak"):
+            self.assert_protected(path, True)
+        for path in ("/w/.ctl/.gitignore", "/w/.ctl/.templates_x/a.md", "/w/.ctl/.flag", "/w/other/.flag_file"):
+            self.assert_protected(path, False)
+
     def test_refusals_name_no_host_files(self):
         result = akasa_vfs.execute_vfs_save("default", "vfs://repo/hostpkg/launcher.py", "x = 1\n", data={})
         self.assertEqual(result["status"], "error")
