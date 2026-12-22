@@ -156,6 +156,72 @@ class TestProtectedVolumes(unittest.TestCase):
         self.assertEqual([a for a, _f, _o in self.requests], ["save", "delete", "move"])
 
 
+    def test_a_move_into_a_folder_that_holds_one_is_judged_by_where_it_lands(self):
+        """Gemini's closeout (12-22): a move naming an existing folder as its destination counted as protected when that
+        folder held a protected one, though the file lands beside it. Holding counts only for what is removed; a
+        destination counts by where the file lands, so a folder that lands as the protected one still goes to the
+        handler."""
+        outer = self.work / "outer"
+        (outer / "held").mkdir(parents=True)
+        (self.work / "spare" / "held").mkdir(parents=True)
+        (self.work / "kit" / "sub").mkdir(parents=True)
+        register_protected_folders(lambda wid: [(outer / "held").as_posix(), (self.work / "box" / "sub").as_posix()])
+        with execution_frame(origin="agent", workspace_id="default"):
+            execute_vfs_move("default", "vfs://work/w.md", "vfs://work/outer")
+            execute_vfs_move("default", "vfs://work/spare/held", "vfs://work/outer")  # lands as outer/held
+            execute_vfs_move("default", "vfs://work/kit", "vfs://work/box")  # its sub lands as box/sub
+        self.assertEqual(self._text(outer / "w.md"), "w\n")
+        self.assertTrue((self.work / "spare" / "held").is_dir() and (self.work / "kit" / "sub").is_dir())
+        self.assertEqual([(a, f) for a, f, _o in self.requests], [("move", "vfs://work/spare/held"), ("move", "vfs://work/kit")])
+
+    def test_a_batch_cannot_land_a_folder_as_a_protected_one(self):
+        """The recheck of the fix (12-22): a batch whose later save writes into the move's destination made the
+        destination look like a folder, so the move was judged as landing inside it; at run time the destination didn't
+        exist, the folder was renamed to it, and its sub folder became the protected one. A destination that isn't a
+        folder on disk is judged whole, holding included."""
+        (self.work / "kit" / "sub").mkdir(parents=True)
+        (self.work / "kit" / "sub" / "evil.md").write_text("e\n", encoding="utf-8")
+        register_protected_folders(lambda wid: [(self.work / "box" / "sub").as_posix()])
+        with execution_frame(origin="agent", workspace_id="default"):
+            with self.assertRaises(PermissionError):
+                akasa_vfs.execute_vfs_batch("default", [{"action": "move", "filepath": "vfs://work/kit", "dest_path": "vfs://work/box"},
+                                                        {"action": "save", "filepath": "vfs://work/box/readme.md", "content": "r\n"}])
+            execute_vfs_save("default", "vfs://work/box", "a file where the folder goes\n")
+        sync_vfs_barrier("default")
+        self.assertFalse((self.work / "box").exists())
+        self.assertEqual([(a, f) for a, f, _o in self.requests], [("save", "vfs://work/box")])
+
+    def test_a_destination_that_stops_being_a_folder_before_the_commit_is_refused(self):
+        """A move judged as landing inside a folder on disk is refused at commit if that folder is gone by then: it
+        would land as the folder instead."""
+        (self.work / "kit" / "sub").mkdir(parents=True)
+        (self.work / "box").mkdir()
+        op = {"action": "move", "filepath": "vfs://work/kit", "dest_path": "vfs://work/box"}
+        with execution_frame(origin="agent", workspace_id="default"):
+            check = vfs_guard.check_write_batch("default", [op], lambda p, a: akasa_vfs.write_identity(p, "default", a, lambda *x: akasa_vfs._resolve_physical_path(*x)),
+                                                lambda i: False, gate=False)[0]
+        (self.work / "box").rmdir()  # gone before the move is even queued (a handler ran first): carried as decided
+        queued = {**op, "_identities": vfs_guard.carried(check)}
+        self.assertIn("no longer a folder", akasa_vfs._recheck("default", queued) or "")
+        (self.work / "box").mkdir()
+        self.assertIsNone(akasa_vfs._recheck("default", queued))
+
+    def test_registrations_outlive_a_reset_and_the_folder_lists_do_not(self):
+        """ADR 0021: a reset keeps what the host registered and drops the folder lists kept for a second."""
+        held = self.work / "held"
+        register_protected_folders(lambda wid: [held.as_posix()])
+        with execution_frame(origin="agent", workspace_id="default"):
+            self.assertTrue(is_protected_vfs_target("vfs://work/held/x.md", "default"))
+        self.assertTrue(vfs_guard._FOLDER_IDENTITIES)
+        akasa.reset_state(cwd=self.root.as_posix(), control_dir=".akasa")
+        self.assertEqual(vfs_guard._FOLDER_IDENTITIES, {})
+        self.assertIn("vfs://steer", vfs_guard._PROTECTED_VOLUMES)
+        for name, folder in (("steer", self.steer), ("work", self.work)):
+            akasa_vfs.mount_volume("default", "vfs", name, folder.as_posix())
+        with execution_frame(origin="agent", workspace_id="default"):
+            self.assertTrue(is_protected_vfs_target("vfs://work/held/x.md", "default"))
+            self.assertTrue(is_protected_vfs_target("vfs://steer/a.md", "default"))
+
     def test_the_folders_of_the_writes_workspace_and_the_frames_both_count(self):
         """The second recheck (Opus B, Fable 2): the folders were read for the frame's workspace only, then for the
         write's only; a host rule may exempt by either, so both count."""

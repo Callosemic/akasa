@@ -29,7 +29,11 @@ place anywhere.
    places a host's loaders read the same configuration from: templates, legacy folders). `source(workspace_id)` names
    them for the write's workspace and the frame's (a host rule may exempt by either), whether or not they exist yet, and a write counts when the folder's identity
    contains the file's (so a link or another volume's path into the folder counts too) or the file's contains the
-   folder's (a delete or move of a folder holding one). The folders' identities are kept for up to a second, and
+   folder's (a delete or move of a folder holding one). A move whose destination is a folder on disk is judged by where
+   it lands inside it: a file moved into a folder that holds a protected one lands beside it and is ordinary, while a
+   folder that lands as one, or lands holding one, counts (12-22, from Gemini's closeout). Any other destination is
+   judged whole, holding included, even when a later operation of the batch writes into it (it doesn't exist yet when
+   the move runs), and a move whose destination was a folder at the check and isn't at commit is refused. The folders' identities are kept for up to a second, and
    forgotten at a VFS reset, since a write is checked against many folders.
 
 ## Consequences

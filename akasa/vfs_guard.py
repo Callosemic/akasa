@@ -85,25 +85,26 @@ def _protected_folder_identities(workspace_id: str) -> List[str]:
     return cached[1]
 
 
-def _in_protected_folder(ident: FileIdentity, workspace_id: Optional[str] = None) -> bool:
-    """True when `ident` lies in a registered folder or holds one (a delete or move of its parent), by the folders of
-    the write's workspace and of the frame's (a host rule may exempt by the frame's, so both count). Compared as
-    identities (whole path segments), like FileIdentity.contains, without building a path per folder."""
+def _in_protected_folder(ident: FileIdentity, workspace_id: Optional[str] = None, holds: bool = True) -> bool:
+    """True when `ident` lies in a registered folder or, with `holds`, holds one (a delete or move of its parent), by
+    the folders of the write's workspace and of the frame's (a host rule may exempt by the frame's, so both count).
+    Compared as identities (whole path segments), like FileIdentity.contains, without building a path per folder."""
     frame_wid = getattr(get_current_frame(), "workspace_id", None) or "default"
     inner = str(ident).rstrip("/")
-    return any(inner == folder or inner.startswith(folder + "/") or folder.startswith(inner + "/")
+    return any(inner == folder or inner.startswith(folder + "/") or (holds and folder.startswith(inner + "/"))
                for wid in dict.fromkeys([workspace_id or frame_wid, frame_wid]) for folder in _protected_folder_identities(wid))
 
 
-def _in_protected_volume(ident: Optional[FileIdentity], workspace_id: Optional[str] = None) -> bool:
-    """True when `ident` lies in a protected volume or folder (or holds a protected folder) and the active origin is
-    not a person's, unless a confirmed protected write is in progress."""
+def _in_protected_volume(ident: Optional[FileIdentity], workspace_id: Optional[str] = None, holds: bool = True) -> bool:
+    """True when `ident` lies in a protected volume or folder (or, with `holds`, holds a protected folder: only what an
+    operation removes counts that way) and the active origin is not a person's, unless a confirmed protected write is
+    in progress."""
     if ident is None or not (_PROTECTED_VOLUMES or _PROTECTED_FOLDER_SOURCES) or _CONFIRMED_PROTECTED_WRITE.get():
         return False
     if origin_class(get_current_origin()) == "human":
         return False
     return (str(getattr(ident, "volume", None) or "").rstrip("/").lower() in _PROTECTED_VOLUMES
-            or _in_protected_folder(ident, workspace_id))
+            or _in_protected_folder(ident, workspace_id, holds))
 
 
 _WRITE_AUTHORIZER: Optional[Callable[..., None]] = None
@@ -306,7 +307,9 @@ def check_write_batch(workspace_id: str, operations: List[Dict[str, Any]], locat
     if gate:
         _gate_batch(checks)
     for check in checks:
-        check["protected"] = _protected_paths(check["op"], check["identities"], check["landing"], workspace_id)
+        dest = check["identities"].get("dest_path")  # decided once, here; carried to the commit as decided
+        check[_DEST_WAS_FOLDER] = check["op"].get("action") == "move" and dest is not None and os.path.isdir(dest.real)
+        check["protected"] = _protected_paths(check["op"], check["identities"], check["landing"], workspace_id, check[_DEST_WAS_FOLDER])
     return checks
 
 
@@ -368,8 +371,15 @@ _ROLE_NAMES = {"filepath": "file", "dest_path": "destination", "delete_source": 
 
 
 def carried(check: Dict[str, Any]) -> Dict[str, str]:
-    """The identities a check saw, by role, for the commit to compare against (recheck_write)."""
-    return {role: str(ident) for role, ident in check["identities"].items()}
+    """The identities a check saw, by role, for the commit to compare against (recheck_write), and whether a move's
+    destination was a folder on disk (its file was judged by where it lands inside it)."""
+    found = {role: str(ident) for role, ident in check["identities"].items()}
+    if check.get(_DEST_WAS_FOLDER):  # as the check decided it, not as the disk is now
+        found[_DEST_WAS_FOLDER] = "1"
+    return found
+
+
+_DEST_WAS_FOLDER = "dest_was_folder"
 
 
 def recheck_write(op: Dict[str, Any], locate: Callable[[str, bool], Any], roots: Callable[[], Iterable[Any]] = list) -> Optional[str]:
@@ -392,6 +402,8 @@ def recheck_write(op: Dict[str, Any], locate: Callable[[str, bool], Any], roots:
     if root:
         return root[1]
     src, dest = checked_now.get("filepath"), checked_now.get("dest_path")
+    if checked.get(_DEST_WAS_FOLDER) and dest is not None and not os.path.isdir(dest.real):  # it would land elsewhere
+        return f"the destination '{op.get('dest_path')}' is no longer a folder"
     if op.get("action") == "move" and src is not None and dest is not None:  # the landing, worked out again on today's disk
         landing = os.path.join(dest.real, os.path.basename(src.real)) if os.path.isdir(dest.real) else dest.real
         if _lands_protected(src.real, landing):
@@ -441,20 +453,22 @@ def _refuse_overlaps(checks: List[Dict[str, Any]]) -> None:
 
 
 def _protected_paths(op: Dict[str, Any], identities: Dict[str, Any], landing: Optional[FileIdentity] = None,
-                     workspace_id: Optional[str] = None) -> List[str]:
+                     workspace_id: Optional[str] = None, dest_is_folder: bool = False) -> List[str]:
     """The paths of an operation that touch a protected target: by the path, its identity, what a removed folder holds,
     and where a move's file or folder contents land; and, for any origin but a person's, the paths whose identity lies
     in a protected volume."""
     named, hits = dict(_op_paths(op)), []
     for role, path in named.items():
         ident = identities.get(role)
-        hit = _protected_hit(path, ident) or _in_protected_volume(ident, workspace_id)
+        lands_inside = role == "dest_path" and dest_is_folder  # a folder on disk: judged by its landing
+        hit = _protected_hit(path, ident) or _in_protected_volume(ident, workspace_id, holds=not lands_inside)
         if not hit and ident is not None and role in _removed_roles(op) and os.path.isdir(ident.real):
             hit = any(_protected_hit(inner) for inner, _rel in _beneath(ident.real))
         if hit:
             hits.append(path)
     src = identities.get("filepath")
-    if landing is not None and src is not None and named["dest_path"] not in hits and _lands_protected(src.real, landing.real):
+    if landing is not None and src is not None and named["dest_path"] not in hits and (
+            _lands_protected(src.real, landing.real) or _in_protected_volume(landing, workspace_id)):  # a landed folder may hold one
         hits.append(named["dest_path"])
     return hits
 
