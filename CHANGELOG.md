@@ -2,6 +2,28 @@
 
 <!-- version list -->
 
+## v0.16.0 (2026-12-22)
+
+### Bug Fixes
+
+- **kernel**: Check a write again after its hooks, free a job's row between tries
+  ([`93a8f56`](https://github.com/Callosemic/akasa/commit/93a8f56fea855cf23d45436ae95411f6ed2b96c7))
+
+- **vfs**: A move into a folder counts by where it lands
+  ([`ab177dc`](https://github.com/Callosemic/akasa/commit/ab177dc2e9d2814f094e06928e976395fbef5407))
+
+### Features
+
+- **kernel**: Add VFS file identity, mount-table generation, and unified write door
+  ([`139bab1`](https://github.com/Callosemic/akasa/commit/139bab1ee27b4e512e97dfc11b20416a2ba09380))
+
+- **leases**: Add leases held by queued work, one owner for scheduled job rows
+  ([`ddc1326`](https://github.com/Callosemic/akasa/commit/ddc1326e52487456b95e259ebf4681f4fb875d43))
+
+- **vfs**: Protected volumes and folders
+  ([`1d9a314`](https://github.com/Callosemic/akasa/commit/1d9a3147c6a4cc134e10dab65cc68b968f75f9aa))
+
+
 ## v0.15.2 (2026-12-17)
 
 ### Bug Fixes
